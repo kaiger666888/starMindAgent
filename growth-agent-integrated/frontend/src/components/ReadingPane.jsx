@@ -1,6 +1,6 @@
 import React, { useMemo, useState, useRef, useEffect } from 'react'
 import * as api from '../api/client'
-import { useStore, updateLayer, clearInflight, setLastViewed, guardAction, goBack, goForward, findNode, getPathNodes, getState, reportReadProgress, tickReadTime, reaskLayer, removeLayer } from '../store/qaStore'
+import { useStore, updateLayer, clearInflight, setLastViewed, guardAction, goBack, goForward, findNode, getPathNodes, getState, reportReadProgress, tickReadTime, reaskLayer, removeLayer, saveScrollPos, getScrollPos } from '../store/qaStore'
 import { renderMarkdown } from './markdownRenderer.jsx'
 import ReaderControls from './ReaderControls'
 import AskDialog from './AskDialog'
@@ -195,11 +195,32 @@ function ReadingLayer({ layer, depth, inflight, canBack, canForward, historyIdx,
   const articleTopRef = useRef(0)   // 正文顶部相对滚动区的偏移(滚动后重算)
   const docVisibleRef = useRef(!document.hidden)
 
+  // —— 滚动位置记忆:历史前进/后退回到某层时,恢复当时读到的位置 ——
+  // 挂载/切层时从快照恢复。正文高度可能尚未稳定(流式补完/字体加载),
+  // 单次 scrollTo 会落在错误位置:用 rAF 连续重试,位置不再变化才算就位。
+  useEffect(() => {
+    const area = scrollAreaRef.current
+    if (!area) return
+    const saved = getScrollPos(layer.qa_id)
+    if (!saved) return
+    let raf = 0
+    let tries = 0
+    const apply = () => {
+      area.scrollTop = saved
+      if (Math.abs(area.scrollTop - saved) < 2 || ++tries > 30) return
+      raf = requestAnimationFrame(apply)
+    }
+    raf = requestAnimationFrame(apply)
+    return () => cancelAnimationFrame(raf)
+  }, [layer.qa_id])
+
   const reportCenter = () => {
     const area = scrollAreaRef.current
     if (!area) return
     const wrap = area.firstElementChild
     if (!wrap) return
+    // 滚动快照:实时记下当前位置(节流由 scroll 事件天然合并不做额外限频)
+    saveScrollPos(layer.qa_id, area.scrollTop)
     const areaRect = area.getBoundingClientRect()
     const wrapRect = wrap.getBoundingClientRect()
     const centerY = areaRect.top + areaRect.height / 2

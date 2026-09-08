@@ -21,6 +21,10 @@ const state = {
   history: [],
   // 历史指针: 当前在 history 中的位置,-1 表示空
   historyIdx: -1,
+  // 各层滚动位置快照: qa_id -> scrollArea.scrollTop。
+  // 历史前进/后退切层时恢复,让"回溯"真正回到当时读到的位置;
+  // 不进 React state(不需要触发渲染),Map 引用稳定避免订阅方误刷。
+  scrollPos: new Map(),
   // 在途互斥：正在流式的 qa_id（其它操作禁用）
   inflight: null,
   // 概念图数据
@@ -101,9 +105,21 @@ export function guardAction(qaId) {
   return true
 }
 
-// 开新树：清空旧探索树 + 浏览历史
+// 开新树：清空旧探索树 + 浏览历史 + 滚动快照
 export function resetStack() {
-  set({ tree: null, currentPath: [], inflight: null, history: [], historyIdx: -1 })
+  set({ tree: null, currentPath: [], inflight: null, history: [], historyIdx: -1, scrollPos: new Map() })
+}
+
+// 记录某层当前滚动位置(切走前/滚动时调用,供回溯时恢复)
+export function saveScrollPos(qaId, scrollTop) {
+  if (!qaId || typeof scrollTop !== 'number') return
+  state.scrollPos.set(qaId, scrollTop)
+}
+
+// 读取某层滚动位置快照(没记录过返回 null,调用方回退到顶部)
+export function getScrollPos(qaId) {
+  const v = state.scrollPos.get(qaId)
+  return typeof v === 'number' ? v : null
 }
 
 // 开第一层（根）：建树
@@ -349,7 +365,7 @@ export function popToLayer(qaId) {
 export function removeLayer(qaId) {
   if (!state.tree) return
   if (state.tree.qa_id === qaId) {
-    set({ tree: null, currentPath: [], inflight: null, history: [], historyIdx: -1 })
+    set({ tree: null, currentPath: [], inflight: null, history: [], historyIdx: -1, scrollPos: new Map() })
     return
   }
   // 从父节点的 children 里摘除
@@ -379,6 +395,8 @@ export function removeLayer(qaId) {
   let nIdx = nh.lastIndexOf(cur)
   if (nIdx === -1) nIdx = Math.min(state.historyIdx, nh.length - 1)
   set({ history: nh, historyIdx: nIdx })
+  // 被删层的滚动快照一并清掉(防脏数据在树重建后误恢复)
+  state.scrollPos.delete(qaId)
   bumpTree()
 }
 
@@ -401,6 +419,8 @@ export function reaskLayer(qaId, newQuestion) {
     loading: true,
     status: 'generating',
   })
+  // 重问等于本层内容全新:滚动快照作废
+  state.scrollPos.delete(qaId)
   bumpTree()
   set({ inflight: qaId })
 }
