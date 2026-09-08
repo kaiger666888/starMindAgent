@@ -253,6 +253,10 @@
 .treeNode:hover .treeAskBtn,
 .treeAskBtn:focus-visible { opacity: 1; }
 .treeAskBtn:hover { border-color: var(--active); background: var(--active-soft); }
+/* 树节点"删"入口:与"问"同构,hover 行时显形;hover 时淡 danger 描边 */
+.treeNode:hover .treeDeleteBtn,
+.treeDeleteBtn:focus-visible { opacity: 1; }
+.treeDeleteBtn:hover:not(:disabled) { border-color: var(--danger); background: var(--danger-soft); }
 /* 层头部"追问"按钮:hover 墨蓝化 */
 .askBtn:hover { color: var(--active); border-color: var(--active); }
 

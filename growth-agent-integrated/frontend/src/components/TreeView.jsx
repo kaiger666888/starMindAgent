@@ -2,7 +2,7 @@ import React, { useState, useRef } from 'react'
 import * as api from '../api/client'
 import {
   useStore, pushLayer, updateLayer, popToLayer, setLastViewed,
-  clearInflight, guardAction, setActiveSession, resetStack, findNode, setRoot,
+  clearInflight, guardAction, setActiveSession, resetStack, findNode, setRoot, removeLayer,
 } from '../store/qaStore'
 import ConceptSummary from './ConceptSummary'
 
@@ -162,6 +162,31 @@ export default function TreeView() {
 
 // 递归渲染树节点：当前 path 上的层高亮，子分支缩进
 function TreeNode({ node, depth, currentPath, onSwitch, onAsk }) {
+  // 删除层：两段式确认（与阅读区删除按钮同构），确认后级联删子层
+  const [confirmingDel, setConfirmingDel] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  // 确认态 3s 未再点自动弹回（防误触后悬停）
+  React.useEffect(() => {
+    if (!confirmingDel) return
+    const id = setTimeout(() => setConfirmingDel(false), 3000)
+    return () => clearTimeout(id)
+  }, [confirmingDel])
+
+  async function onDelete(e) {
+    e.stopPropagation()
+    if (!confirmingDel) { setConfirmingDel(true); return }
+    setDeleting(true)
+    try {
+      await api.deleteLayer(node.qa_id)
+      removeLayer(node.qa_id)
+    } catch (err) {
+      console.error('[TreeView onDelete] 删除失败:', err)
+      setConfirmingDel(false)
+    } finally {
+      setDeleting(false)
+    }
+  }
+
   if (!node) return null
   const isCurrent = currentPath[currentPath.length - 1] === node.qa_id
   const onPath = currentPath.includes(node.qa_id)  // 在当前路径上
@@ -270,6 +295,24 @@ function TreeNode({ node, depth, currentPath, onSwitch, onAsk }) {
           title="就这层追问"
           aria-label={`就第 ${depth} 层追问`}
         >问</button>
+        {/* 删除入口：hover 露出小方章，两段式确认（与阅读区删除同构）。
+            生成中的层不可删（后端还在流式写它） */}
+        <button
+          className="treeDeleteBtn"
+          style={{
+            ...styles.treeDelBtn,
+            ...(confirmingDel ? styles.treeDelBtnConfirm : {}),
+            ...(node.loading ? styles.treeDelBtnDisabled : {}),
+          }}
+          onClick={onDelete}
+          disabled={deleting || node.loading}
+          title={
+            node.loading ? '生成中，暂不能删除'
+              : confirmingDel ? '再点一次确认删除（含全部子层）'
+                : '删除这一层（含全部子层）'
+          }
+          aria-label={confirmingDel ? `确认删除第 ${depth} 层` : `删除第 ${depth} 层`}
+        >{deleting ? '…' : (confirmingDel ? '确' : '删')}</button>
       </div>
       {/* 子分支：当前路径上的层展开 children，非路径上的层也展开（树导航可见） */}
       {hasChildren && (
@@ -329,6 +372,23 @@ const styles = {
     color: 'var(--active)', borderRadius: 'var(--r-sm)',
     fontFamily: 'var(--serif)', fontSize: 11, fontWeight: 600,
     cursor: 'pointer', opacity: 0, transition: 'opacity 0.15s, border-color 0.15s',
+  },
+  // 树上"删"入口:与"问"章同构的小方章,hover 露出。
+  // 常态 danger 色淡描边(破坏性动作的预信号),确认态 danger 实底。
+  treeDelBtn: {
+    width: 20, flexShrink: 0, alignSelf: 'center', marginLeft: 3,
+    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+    background: 'transparent', border: '1px solid transparent',
+    color: 'var(--danger)', borderRadius: 'var(--r-sm)',
+    fontFamily: 'var(--serif)', fontSize: 11, fontWeight: 600,
+    cursor: 'pointer', opacity: 0, transition: 'opacity 0.15s, border-color 0.15s, background 0.15s',
+  },
+  treeDelBtnConfirm: {
+    opacity: 1, background: 'var(--danger)', color: 'var(--paper)',
+    borderColor: 'var(--danger)',
+  },
+  treeDelBtnDisabled: {
+    opacity: 0, pointerEvents: 'none',
   },
   childrenWrap: { marginLeft: 14, display: 'flex', flexDirection: 'column', gap: 1, marginTop: 1 },
   layerBtn: {
