@@ -19,7 +19,8 @@ import 'katex/dist/katex.min.css'
 // 误判防护:内联 $...$ 内必须含 LaTeX 特征字符(^ \ { } _ =)才按公式
 // 渲染,否则是金额($100)按普通文本;未闭合 $ 也按文本(流式半截公式)。
 
-const LATEX_HINT = /[\^{}_=]/  // 判定"这像 LaTeX"的特征字符
+// 判定"这像 LaTeX"的特征字符:\\ 命令符本身也算(\ll \min 等无 {}_= 的公式)
+const LATEX_HINT = /[\\^{}_=]/
 
 function renderKatex(tex, displayMode) {
   try {
@@ -36,25 +37,28 @@ function renderKatex(tex, displayMode) {
 }
 
 // 提取行内 $...$ 段:返回 [{type:'tex', tex} | {type:'text', text}]
+// 扫描 pos 与已输出 emitted 分离:非公式 $ 保持字面量,不丢弃两侧文本
 function splitInlineMath(text) {
   const out = []
-  let pos = 0
+  let pos = 0      // 扫描位置
+  let emitted = 0  // 已输出到的位置
   while (pos < text.length) {
     const d = text.indexOf('$', pos)
     if (d < 0) break
     const close = text.indexOf('$', d + 1)
     if (close < 0) break  // 未闭合(流式中):剩余全部按文本
     const inner = text.slice(d + 1, close)
-    // 误判防护:空串或无 LaTeX 特征字符(如金额 $100)不按公式
-    if (inner && LATEX_HINT.test(inner)) {
-      if (d > pos) out.push({ type: 'text', text: text.slice(pos, d) })
+    // 误判防护:金额 $100 不按公式;含 LaTeX 特征字符或单变量($r$ $W$ $x_0$)按公式
+    const isMath = inner && (LATEX_HINT.test(inner) || /^[a-zA-Z](?:[_^][a-zA-Z0-9])?$/.test(inner))
+    if (isMath) {
+      if (d > emitted) out.push({ type: 'text', text: text.slice(emitted, d) })
       out.push({ type: 'tex', tex: inner })
-      pos = close + 1
+      pos = emitted = close + 1
       continue
     }
-    pos = d + 1  // 不是公式,$ 按普通文本跳过
+    pos = d + 1  // 不是公式,$ 按普通文本跳过继续找下一对
   }
-  if (pos < text.length) out.push({ type: 'text', text: text.slice(pos) })
+  if (emitted < text.length) out.push({ type: 'text', text: text.slice(emitted) })
   return out
 }
 
