@@ -72,9 +72,11 @@ async def import_markdown(user_id: str, title: str, content: str) -> dict:
         await s.flush()
         session_id = sess.session_id
         # 建 L0 根 QAStep（不推理，直接 waiting）
+        # answer 存 md 原文：阅读区由前端渲染器渲染（标题/表格/代码/mermaid）；
+        # content_plain 供检索/概念抽取，若存 plain 会把代码块与结构标记全部拍平
         qa = QAStep(
             session_id=session_id,
-            question=title, answer=content_plain,
+            question=title, answer=content,
             status="waiting", depth=0,  # L0 depth=0
             material_id=material_id,
         )

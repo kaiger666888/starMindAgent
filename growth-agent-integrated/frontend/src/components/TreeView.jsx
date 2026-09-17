@@ -82,11 +82,11 @@ export default function TreeView() {
       const result = await api.uploadMarkdown(uid, file)
       setActiveSession(result.qa_id)  // 用 L0 qa_id 作 active session
       resetStack()
-      // 建 L0 根层：question=文件名，answer=文件全文，concepts=抽取的
+      // 建 L0 根层：question=文件名，answer=md 原文（渲染器渲染，含 mermaid/表格）
       setRoot({
         qa_id: result.qa_id,
         question: result.title,
-        answer: result.content_plain,
+        answer: result.content,
         status: 'waiting',
         concepts: result.concepts || [],
         layer_summary: '',
