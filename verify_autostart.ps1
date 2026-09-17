@@ -4,7 +4,11 @@ Write-Host ('State: ' + $t.State)
 Write-Host ('Execute: ' + $t.Actions[0].Execute)
 Write-Host ('Arguments: ' + $t.Actions[0].Arguments)
 Write-Host ('WorkDir: ' + $t.Actions[0].WorkingDirectory)
-Write-Host ('Trigger: ' + $t.Triggers[0].CimClass.CimClassName)
+$i = 0
+foreach ($trig in $t.Triggers) {
+  Write-Host ('Trigger[' + $i + ']: ' + $trig.CimClass.CimClassName + ' Repetition=' + $trig.Repetition.Interval)
+  $i++
+}
 
 # 触发运行（幂等脚本：已在跑的服务会跳过）
 Start-ScheduledTask -TaskName 'starMindAgent 全栈自启'

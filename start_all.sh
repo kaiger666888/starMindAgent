@@ -6,7 +6,12 @@
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
 # 日志统一落文件（计划任务调 stdout 会被丢弃，脚本内部重定向保证可追溯）
-exec >> /tmp/starMind_autostart.log 2>&1
+# 周期触发下日志持续追加，超 1MB 轮转防膨胀
+LOG=/tmp/starMind_autostart.log
+if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+  mv -f "$LOG" "$LOG.old"
+fi
+exec >> "$LOG" 2>&1
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 
