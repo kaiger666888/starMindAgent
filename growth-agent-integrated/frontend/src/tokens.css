@@ -228,9 +228,12 @@
   transition: background-color 0.4s ease, color 0.4s ease;
 }
 
-/* 尊重 prefers-reduced-motion:关闭呼吸/淡入动画 */
+/* 尊重 prefers-reduced-motion:关闭呼吸/淡入动画
+ * 作用域必须限 #root(应用自身),不能用 *:mermaid 渲染时会把测量 DOM
+ * 挂到 body 下(React 树外),全局动画时长覆盖会打断它的 label 测量,
+ * 布局被撑爆数十倍(reduced-motion 开启时实测 8755x58576) */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  #root *, #root *::before, #root *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
