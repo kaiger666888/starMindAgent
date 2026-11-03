@@ -390,6 +390,10 @@ class KnowledgeChunk(Base):
     chunk_type: Mapped[str] = mapped_column(String(32), nullable=False, default="doc")
     source_path: Mapped[str | None] = mapped_column(String(512))
     language: Mapped[str | None] = mapped_column(String(32))
+    # 010 增列（P1 ORM 遗漏补齐：迁移 DDL 有 module_path/symbol_name 两列、ORM 未映射，
+    # sqlite create_all 测试路径与 ORM 写入都需要；列定义逐字对齐 010 迁移）
+    module_path: Mapped[str | None] = mapped_column(String(512))
+    symbol_name: Mapped[str | None] = mapped_column(String(256))
     embedding: Mapped[list | None] = mapped_column(_VECTOR)
     embed_model: Mapped[str] = mapped_column(String(64), nullable=False, default="bge-m3")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
