@@ -79,13 +79,38 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| (roadmapper 填充) | | |
+| ING-01 | Phase 2 | Pending |
+| ING-02 | Phase 2 | Pending |
+| ING-03 | Phase 2 | Pending |
+| ING-04 | Phase 2 | Pending |
+| ING-05 | Phase 2 | Pending |
+| CHK-01 | Phase 2 | Pending |
+| CHK-02 | Phase 2 | Pending |
+| CHK-03 | Phase 2 | Pending |
+| EMB-01 | Phase 3 | Pending |
+| EMB-02 | Phase 3 | Pending |
+| EMB-03 | Phase 3 | Pending |
+| SYN-01 | Phase 4 | Pending |
+| SYN-02 | Phase 4 | Pending |
+| SYN-03 | Phase 4 | Pending |
+| SYN-04 | Phase 4 | Pending |
+| RTE-01 | Phase 5 | Pending |
+| RTE-02 | Phase 5 | Pending |
+| RTE-03 | Phase 5 | Pending |
+| RTE-04 | Phase 6 | Pending |
+| RTE-05 | Phase 6 | Pending |
+| CLO-01 | Phase 6 | Pending |
+| CLO-02 | Phase 6 | Pending |
+| MCP-01 | Phase 6 | Pending |
+| OPS-01 | Phase 1 | Pending |
+| OPS-02 | Phase 1 | Pending |
+| OPS-03 | Phase 2 | Pending |
 
 **Coverage:**
-- v1 requirements: 25 total
-- Mapped to phases: 0
-- Unmapped: 25 ⚠️
+- v1 requirements: 26 total
+- Mapped to phases: 26
+- Unmapped: 0 ✓
 
 ---
 *Requirements defined: 2026-11-03*
-*Last updated: 2026-11-03 after initial definition*
+*Last updated: 2026-11-03 after roadmap phase mapping (6 phases, 26/26 mapped)*
