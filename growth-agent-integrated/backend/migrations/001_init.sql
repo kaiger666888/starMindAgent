@@ -12,7 +12,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;  -- gen_random_uuid()
 -- ---------------------------------------------------------------------------
 -- 概念节点：唯一一等公民
 -- ---------------------------------------------------------------------------
-CREATE TABLE concept_node (
+CREATE TABLE IF NOT EXISTS concept_node (
     concept_id      UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
     canonical_name  TEXT        NOT NULL,
     aliases         JSONB       NOT NULL DEFAULT '[]'::jsonb,   -- ["别名1","别名2"]
@@ -24,14 +24,14 @@ CREATE TABLE concept_node (
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- 别名精确匹配加速归一化第一级
-CREATE INDEX idx_concept_aliases_gin ON concept_node USING GIN (aliases jsonb_path_ops);
-CREATE INDEX idx_concept_canonical_name ON concept_node (canonical_name);
-CREATE INDEX idx_concept_domain ON concept_node (domain_tag);
+CREATE INDEX IF NOT EXISTS idx_concept_aliases_gin ON concept_node USING GIN (aliases jsonb_path_ops);
+CREATE INDEX IF NOT EXISTS idx_concept_canonical_name ON concept_node (canonical_name);
+CREATE INDEX IF NOT EXISTS idx_concept_domain ON concept_node (domain_tag);
 
 -- ---------------------------------------------------------------------------
 -- 概念边：单表 + origin 派生三状态视图
 -- ---------------------------------------------------------------------------
-CREATE TABLE concept_edge (
+CREATE TABLE IF NOT EXISTS concept_edge (
     edge_id        UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
     session_id     UUID        NOT NULL,
     source_id      UUID        NOT NULL REFERENCES concept_node(concept_id) ON DELETE CASCADE,
@@ -42,13 +42,13 @@ CREATE TABLE concept_edge (
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (session_id, source_id, target_id, origin)
 );
-CREATE INDEX idx_edge_session_origin ON concept_edge (session_id, origin);
-CREATE INDEX idx_edge_source ON concept_edge (source_id);
+CREATE INDEX IF NOT EXISTS idx_edge_session_origin ON concept_edge (session_id, origin);
+CREATE INDEX IF NOT EXISTS idx_edge_source ON concept_edge (source_id);
 
 -- ---------------------------------------------------------------------------
 -- 问答会话
 -- ---------------------------------------------------------------------------
-CREATE TABLE qa_session (
+CREATE TABLE IF NOT EXISTS qa_session (
     session_id    UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id        TEXT,
     domain_tag     TEXT,
@@ -59,7 +59,7 @@ CREATE TABLE qa_session (
 -- QAStep：显式状态机，parent_qa_id 自引用挂出探索树
 -- 乐观锁：version 字段，写入时 WHERE version = $expected
 -- ---------------------------------------------------------------------------
-CREATE TABLE qa_step (
+CREATE TABLE IF NOT EXISTS qa_step (
     qa_id                  UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
     session_id             UUID        NOT NULL REFERENCES qa_session(session_id) ON DELETE CASCADE,
     parent_qa_id           UUID        REFERENCES qa_step(qa_id) ON DELETE CASCADE,  -- 下钻时挂父
@@ -81,15 +81,15 @@ CREATE TABLE qa_step (
     created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_qastep_session ON qa_step (session_id);
-CREATE INDEX idx_qastep_parent  ON qa_step (parent_qa_id);
-CREATE INDEX idx_qastep_status  ON qa_step (session_id, status);
+CREATE INDEX IF NOT EXISTS idx_qastep_session ON qa_step (session_id);
+CREATE INDEX IF NOT EXISTS idx_qastep_parent  ON qa_step (parent_qa_id);
+CREATE INDEX IF NOT EXISTS idx_qastep_status  ON qa_step (session_id, status);
 
 -- ---------------------------------------------------------------------------
 -- 归一化 / merge-undo audit log（只追加）
 -- 既记录归一化决策，也记录 merge/undo 动作，评测可按 qa_id 回放并与 golden set 比对
 -- ---------------------------------------------------------------------------
-CREATE TABLE audit_log (
+CREATE TABLE IF NOT EXISTS audit_log (
     log_id              BIGSERIAL   PRIMARY KEY,
     qa_id               UUID        REFERENCES qa_step(qa_id) ON DELETE SET NULL,  -- 评测回放入口
     session_id          UUID        REFERENCES qa_session(session_id) ON DELETE CASCADE,
@@ -107,14 +107,14 @@ CREATE TABLE audit_log (
     payload             JSONB       NOT NULL DEFAULT '{}'::jsonb,  -- 合并前完整快照，支持精确回放
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_audit_qa ON audit_log (qa_id);
-CREATE INDEX idx_audit_merge ON audit_log (merge_id);
-CREATE INDEX idx_audit_session ON audit_log (session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_qa ON audit_log (qa_id);
+CREATE INDEX IF NOT EXISTS idx_audit_merge ON audit_log (merge_id);
+CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log (session_id, created_at);
 
 -- ---------------------------------------------------------------------------
 -- 异步补标注任务（持久化，worker 池消费，不进内存队列）
 -- ---------------------------------------------------------------------------
-CREATE TABLE backfill_task (
+CREATE TABLE IF NOT EXISTS backfill_task (
     task_id        UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
     qa_id          UUID        NOT NULL REFERENCES qa_step(qa_id) ON DELETE CASCADE,
     status         TEXT        NOT NULL DEFAULT 'pending'
@@ -124,7 +124,7 @@ CREATE TABLE backfill_task (
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_backfill_pending ON backfill_task (status, created_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_backfill_pending ON backfill_task (status, created_at) WHERE status = 'pending';
 
 -- ---------------------------------------------------------------------------
 -- 递归 CTE：查询某会话整棵探索树（层级展开）
@@ -178,6 +178,8 @@ BEGIN
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
+-- 触发器幂等：DROP IF EXISTS + CREATE（重放安全；本应用单用户本地部署，窗口期无并发写风险）
+DROP TRIGGER IF EXISTS trg_qastep_depth ON qa_step;
 CREATE TRIGGER trg_qastep_depth BEFORE INSERT ON qa_step
     FOR EACH ROW EXECUTE FUNCTION enforce_bloat_limits();
 
@@ -185,7 +187,9 @@ CREATE TRIGGER trg_qastep_depth BEFORE INSERT ON qa_step
 CREATE OR REPLACE FUNCTION touch_updated_at() RETURNS TRIGGER AS $$
 BEGIN NEW.updated_at = now(); RETURN NEW; END;
 $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_qastep_touch ON qa_step;
 CREATE TRIGGER trg_qastep_touch BEFORE UPDATE ON qa_step
     FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
+DROP TRIGGER IF EXISTS trg_concept_touch ON concept_node;
 CREATE TRIGGER trg_concept_touch BEFORE UPDATE ON concept_node
     FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
