@@ -58,6 +58,8 @@ class Settings:
     embedding_api_key: str = os.getenv("EMBEDDING_API_KEY", "")
     embedding_model: str = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
     embedding_dim: int = int(os.getenv("EMBEDDING_DIM", "1024"))
+    # 概念归一化 Embedder 开关（Phase 3）：real=走真实向量，mock=默认桩（行为与历史一致）
+    embedding_backend: str = os.getenv("EMBEDDING_BACKEND", "mock")
 
 
 settings = Settings()

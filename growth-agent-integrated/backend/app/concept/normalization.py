@@ -303,4 +303,31 @@ class ConceptNormalizer:
         }
 
 
-normalizer = ConceptNormalizer(embedder=MockEmbedder(), judge=LLMJudge())
+def _default_concept_embedder() -> Embedder:
+    """模块装配工厂（Phase 3 EMB-01）：EMBEDDING_BACKEND=real 且端点已配置时接真实向量。
+
+    非 real / base_url 未配置 / 构造抛错 → MockEmbedder + warning（默认行为与历史完全一致）。
+    import 方向单向：本文件 → app.learning.embedder（embedder 不得反向 import 本文件）。
+    """
+    from app.config import settings
+    try:
+        if settings.embedding_backend != "real" or not settings.embedding_base_url:
+            if settings.embedding_backend == "real":
+                log.warning("EMBEDDING_BACKEND=real but EMBEDDING_BASE_URL unset, "
+                            "falling back to MockEmbedder")
+            return MockEmbedder()
+        from app.learning.embedder import EmbeddingClient, RealConceptEmbedder
+        client = EmbeddingClient(
+            base_url=settings.embedding_base_url,
+            api_key=settings.embedding_api_key,
+            model=settings.embedding_model,
+            batch_size=16,
+        )
+        log.info("concept normalizer uses RealConceptEmbedder (model=%s)", settings.embedding_model)
+        return RealConceptEmbedder(client=client)
+    except Exception as e:  # 装配失败不阻塞启动，退回 mock
+        log.warning("RealConceptEmbedder init failed (%s), fallback to MockEmbedder", e)
+        return MockEmbedder()
+
+
+normalizer = ConceptNormalizer(embedder=_default_concept_embedder(), judge=LLMJudge())

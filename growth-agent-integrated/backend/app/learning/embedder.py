@@ -24,7 +24,7 @@ from sqlalchemy import or_, select
 
 from app.config import settings
 from app.db import session_scope
-from app.models.tables import KnowledgeChunk
+from app.models.tables import ConceptNode, KnowledgeChunk
 
 log = logging.getLogger(__name__)
 
@@ -303,3 +303,47 @@ async def embed_missing_chunks(
     log.info("embed_missing_chunks material=%s model=%s embedded=%d",
              material_id, target_model, count)
     return count
+
+
+class RealConceptEmbedder:
+    """真实概念归一化 Embedder（EMBEDDING_BACKEND=real 时接入 ConceptNormalizer）。
+
+    满足 normalization.py 的 Embedder Protocol（embed/recall）：
+    - embed：单文本 → 真向量（EMBEDDING_DIM 维，L2 已归一化），替换 MockEmbedder
+      的 `[len, text]` 塞文本技巧；
+    - recall：ConceptNode 规范名批量嵌入 + Python 余弦相似度（向量已 L2 归一化，
+      点积即余弦），降序 topk。取样宽度 topk*8 对齐 MockEmbedder 现有行为；
+    - 候选批量嵌入失败 → EmbeddingUnavailable（normalizer 调用方已有 try/except）。
+    """
+
+    def __init__(self, client: EmbeddingClient):
+        self._client = client
+
+    async def embed(self, text: str) -> list[float]:
+        return (await self._client.embed_batch([text]))[0]
+
+    async def recall(self, vec: list[float], session_id: str,
+                     topk: int) -> list[tuple[str, float]]:
+        async with session_scope() as s:
+            rows = (
+                (
+                    await s.execute(
+                        select(ConceptNode.concept_id, ConceptNode.canonical_name)
+                        .order_by(ConceptNode.canonical_name)
+                        .limit(topk * 8)
+                    )
+                )
+                .all()
+            )
+        if not rows:
+            return []
+        try:
+            cvecs = await self._client.embed_batch([r[1] for r in rows])
+        except EmbeddingError as e:
+            raise EmbeddingUnavailable(f"concept recall embed failed: {e}") from e
+        out = [
+            (cid, round(sum(a * b for a, b in zip(vec, cvec)), 4))
+            for (cid, _name), cvec in zip(rows, cvecs)
+        ]
+        out.sort(key=lambda x: x[1], reverse=True)
+        return out[:topk]
