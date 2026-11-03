@@ -38,5 +38,22 @@ class Settings:
         "THRESHOLDS_PATH", os.path.join(os.path.dirname(__file__), "thresholds.local.json")
     )
 
+    # —— 工程导入预算（Phase 1 数据地基；worker 全程检查，PITFALLS R1/R16）——
+    ingest_max_files: int = int(os.getenv("INGEST_MAX_FILES", "2000"))
+    ingest_max_total_bytes: int = int(os.getenv("INGEST_MAX_TOTAL_BYTES", str(256 * 1024 * 1024)))
+    ingest_max_file_bytes: int = int(os.getenv("INGEST_MAX_FILE_BYTES", str(256 * 1024)))
+    ingest_max_llm_calls: int = int(os.getenv("INGEST_MAX_LLM_CALLS", "50"))
+    ingest_llm_concurrency: int = int(os.getenv("INGEST_LLM_CONCURRENCY", "2"))
+    ingest_chunk_max_chars: int = int(os.getenv("INGEST_CHUNK_MAX_CHARS", "1600"))
+    ingest_embed_batch: int = int(os.getenv("INGEST_EMBED_BATCH", "32"))
+    ingest_summary_timeout_s: float = float(os.getenv("INGEST_SUMMARY_TIMEOUT_S", "120"))
+    ingest_upload_max_bytes: int = int(os.getenv("INGEST_UPLOAD_MAX_BYTES", str(200 * 1024 * 1024)))
+
+    # —— Embedding（Phase 3 消费；未配置 base_url 时后端退 NullEmbedder，词法检索独立可用）——
+    embedding_base_url: str = os.getenv("EMBEDDING_BASE_URL", "")
+    embedding_api_key: str = os.getenv("EMBEDDING_API_KEY", "")
+    embedding_model: str = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
+    embedding_dim: int = int(os.getenv("EMBEDDING_DIM", "1024"))
+
 
 settings = Settings()
