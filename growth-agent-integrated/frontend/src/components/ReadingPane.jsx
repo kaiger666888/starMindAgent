@@ -527,9 +527,24 @@ function ContextBlock({ context }) {
       <div style={styles.contextBody}>
         {shown.map((s, i) => {
           const text = expanded ? s : truncateText(s, CHAR_LIMIT)
+          // EMB-03 证据前缀：按首个 " — " 拆分，前缀（module_path/symbol_name 或
+          // source_path 文件级锚点）用等宽 code 渲染 + title 悬停可见完整路径。
+          // 无分隔符的 snippet 走原 markdown 路径，行为不变。
+          const sep = text.indexOf(' — ')
+          const hasPrefix = sep > 0
+          const prefix = hasPrefix ? text.slice(0, sep) : ''
+          const body = hasPrefix ? text.slice(sep + 3) : text
           return (
             <div key={i} style={styles.contextSnippet}>
-              {renderMarkdown(text, [], () => null)}
+              {hasPrefix ? (
+                <>
+                  <code style={styles.contextEvidence} title={prefix}>{prefix}</code>
+                  {' — '}
+                  {renderMarkdown(body, [], () => null)}
+                </>
+              ) : (
+                renderMarkdown(text, [], () => null)
+              )}
             </div>
           )
         })}
@@ -1117,6 +1132,10 @@ const styles = {
     fontFamily: 'var(--serif)', fontSize: 13, lineHeight: 1.65,
     color: 'var(--ink-soft)', letterSpacing: '0.01em',
     padding: 0, margin: 0,
+  },
+  contextEvidence: {
+    fontFamily: 'var(--mono)', fontSize: 11, opacity: 0.75,
+    marginRight: 4, padding: 0, background: 'none', border: 'none',
   },
   contextToggle: {
     alignSelf: 'flex-start', background: 'none', border: 'none', cursor: 'pointer',
