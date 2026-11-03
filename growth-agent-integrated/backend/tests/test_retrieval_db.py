@@ -64,6 +64,8 @@ async def _seed_material(engine, title: str) -> str:
 
 async def _insert_chunk(engine, material_id, idx: int, content: str, *,
                         source_path: str | None = None,
+                        module_path: str | None = None,
+                        symbol_name: str | None = None,
                         embed_model: str = TARGET_MODEL,
                         embedding: list | None = None) -> int:
     """Core insert 走 ORM 表（向量列 bind_processor 实测路径）。返回 chunk id。"""
@@ -71,7 +73,8 @@ async def _insert_chunk(engine, material_id, idx: int, content: str, *,
     async with engine.begin() as conn:
         row = await conn.execute(tbl.insert().values(
             material_id=material_id, chunk_index=idx, content=content,
-            source_path=source_path, embed_model=embed_model, embedding=embedding,
+            source_path=source_path, module_path=module_path, symbol_name=symbol_name,
+            embed_model=embed_model, embedding=embedding,
         ))
         return row.inserted_primary_key[0]
 
@@ -180,7 +183,8 @@ async def test_pg_embed_missing_chunks_and_idempotent(pg_db, monkeypatch):
 async def test_pg_full_chain_shape(pg_db):
     mid = await _seed_material(pg_db, "全链路材料")
     await _insert_chunk(pg_db, mid, 0, "一致性哈希把 key 均匀映射到环形空间",
-                        source_path="docs/hash.md")
+                        source_path="docs/hash.md",
+                        module_path="app/learning", symbol_name="retrieval")
     await _insert_chunk(pg_db, mid, 1, "Raft 随机选举超时避免分票",
                         source_path="docs/raft.md")
     result = await get_material_context_detail(str(mid), "一致性哈希扩容", 2000)
@@ -190,7 +194,8 @@ async def test_pg_full_chain_shape(pg_db):
     assert result["matched_chunks"] >= 1
     assert 0.0 <= result["preparation"] <= 1.0
     assert any(" — " in s for s in result["snippets"]), "证据前缀必须带 ' — ' 分隔"
-    assert any("docs/hash.md" in s for s in result["snippets"])
+    # mp/sym 优先于 source_path（EMB-03 文件级锚点）
+    assert any(s.startswith("app/learning/retrieval — ") for s in result["snippets"])
 
 
 # ---------------------------------------------------------------- sqlite

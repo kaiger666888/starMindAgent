@@ -214,21 +214,23 @@ def _scoped(script):
 
 async def test_context_from_chunks_shape_and_prefix(monkeypatch):
     # 调用序：_count_chunks → _lexical_leg → _fetch_chunks（_vector_leg 被 stub 掉）
+    # fetch 行形状：(id, content, module_path, symbol_name, source_path)
     lex_rows = [(2, "一致性哈希把 key 映射到环上"), (1, "Raft 用随机超时选主")]
-    fetch_rows = [(1, "Raft 用随机超时选主", "docs/raft.md"),
-                  (2, "一致性哈希把 key 映射到环上", "docs/hash.md")]
+    fetch_rows = [(1, "Raft 用随机超时选主", None, None, "docs/raft.md"),
+                  (2, "一致性哈希把 key 映射到环上", "app/learning", "retrieval", "x.py")]
     monkeypatch.setattr(rt, "_vector_leg", _async_const({}))
     monkeypatch.setattr(rt, "session_scope", _scoped([[[6]], lex_rows, fetch_rows]))
 
     result = await rt.context_from_chunks("mat-1", "一致性哈希", 2000)
     assert set(result.keys()) == {"context_text", "snippets", "preparation",
                                   "total_chunks", "matched_chunks"}
-    # 词法打分：chunk2 命中"一致性哈希"与"哈希"两词 > chunk1 → 排前
-    assert result["snippets"][0] == "docs/hash.md — 一致性哈希把 key 映射到环上"
+    # 词法打分：chunk2 命中"一致性哈希"与"哈希"两词 > chunk1 → 排前；
+    # chunk2 有 mp/sym → 前缀 "app/learning/retrieval"；chunk1 退化 source_path
+    assert result["snippets"][0] == "app/learning/retrieval — 一致性哈希把 key 映射到环上"
     assert result["total_chunks"] == 6
     assert result["matched_chunks"] == 2
     assert result["preparation"] == round(2 / 6, 3)
-    assert " — " in result["snippets"][1]
+    assert result["snippets"][1] == "docs/raft.md — Raft 用随机超时选主"
 
 
 async def test_context_from_chunks_zero_hit_empty_return(monkeypatch):
@@ -241,7 +243,7 @@ async def test_context_from_chunks_zero_hit_empty_return(monkeypatch):
 
 async def test_context_from_chunks_missing_prefix_bare_content(monkeypatch):
     lex_rows = [(1, "裸内容无路径")]
-    fetch_rows = [(1, "裸内容无路径", None)]
+    fetch_rows = [(1, "裸内容无路径", None, None, None)]
     monkeypatch.setattr(rt, "_vector_leg", _async_const({}))
     monkeypatch.setattr(rt, "session_scope", _scoped([[[1]], lex_rows, fetch_rows]))
     result = await rt.context_from_chunks("mat-1", "裸内容", 2000)

@@ -12,10 +12,10 @@
 - 证据前缀（EMB-03 文件级锚点）：`module_path/symbol_name — 内容[:160]`，
   module_path 缺失回退 source_path。
 
-诚实边界（PLAN.md Must-have 备注）：KnowledgeChunk ORM（P1）未映射 module_path/
-symbol_name 两列（PG 010 迁移已加列但 ORM 缺映射，sqlite create_all 亦无）——
-本模块 mp/sym 恒传 None，前缀退 source_path；两列入 ORM 后在 context_from_chunks
-的 select 处单点接上即可，无 schema 改动。
+诚实边界（PLAN.md Must-have 备注）：EMB-03 落地为**文件级锚点**（module_path ↔ 目录
+路径、source_path ↔ 文件路径），无行号——行号精度需 P2 chunker 增加 line 列后才有
+数据源。mp/sym 由 P2 的 ORM 补列（6ce4fb7）接入本模块 select，未填充时前缀按
+evidence_prefix 退化链回退 source_path。
 """
 from __future__ import annotations
 
@@ -180,21 +180,29 @@ def default_embedder_gate():
     return default_embedder()
 
 
-async def _fetch_chunks(material_id: str, ids: list[int]) -> dict[int, tuple[str, str | None]]:
-    """按 id 取回 (content, source_path)（组装用；module_path/symbol_name 待 ORM 映射后单点接入）。"""
+async def _fetch_chunks(
+    material_id: str, ids: list[int]
+) -> dict[int, tuple[str, str | None, str | None, str | None]]:
+    """按 id 取回 (content, module_path, symbol_name, source_path)（证据前缀数据源）。"""
     if not ids:
         return {}
     async with session_scope() as s:
         rows = (
             (
                 await s.execute(
-                    select(KnowledgeChunk.id, KnowledgeChunk.content, KnowledgeChunk.source_path)
+                    select(
+                        KnowledgeChunk.id,
+                        KnowledgeChunk.content,
+                        KnowledgeChunk.module_path,
+                        KnowledgeChunk.symbol_name,
+                        KnowledgeChunk.source_path,
+                    )
                     .where(KnowledgeChunk.id.in_(ids))
                 )
             )
             .all()
         )
-    return {r[0]: (r[1], r[2]) for r in rows}
+    return {r[0]: (r[1], r[2], r[3], r[4]) for r in rows}
 
 
 async def _count_chunks(material_id: str) -> int:
@@ -229,9 +237,8 @@ async def context_from_chunks(material_id: str, query: str, max_chars: int = 200
         info = chunks.get(cid)
         if not info:
             continue  # 融合后行已被删除（并发安全）
-        content, source_path = info
-        # EMB-03 文件级锚点：mp/sym 数据源（ORM 映射）就绪后在此单点接入
-        prefix = evidence_prefix(None, None, source_path)
+        content, mp, sym, source_path = info
+        prefix = evidence_prefix(mp, sym, source_path)
         snippets.append(f"{prefix} — {content[:SNIPPET_CHARS]}" if prefix
                         else content[:SNIPPET_CHARS])
     out, ctx_text = pack_budget(snippets, max_chars)
