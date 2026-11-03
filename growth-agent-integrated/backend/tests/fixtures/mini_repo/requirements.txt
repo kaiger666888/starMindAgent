@@ -1,0 +1,2 @@
+# 测试夹具依赖（假数据，仅供 walker/chunker 测试使用）
+fastapi>=0.110
