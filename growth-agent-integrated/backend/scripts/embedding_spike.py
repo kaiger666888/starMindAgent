@@ -39,7 +39,8 @@ BATCH_SAFE = 32      # 探针 B：安全批量（research/STACK §3 社区情报
 BATCH_OVER = 33      # 探针 B：越界批量（期望 4xx；若 200 则记录实际上限）
 WRONG_MODEL = "__definitely_not_a_real_model__"  # 探针 C：错误模型名
 OLLAMA_URL = "http://localhost:11434/v1"
-PG_DEFAULT_URL = "postgresql+asyncpg://dev:dev@localhost:5432/growth_agent_test"
+# 127.0.0.1 而非 localhost：Windows 下 asyncpg 先试 ::1 超时（实测 21s/连接）
+PG_DEFAULT_URL = "postgresql+asyncpg://dev:dev@127.0.0.1:5432/growth_agent_test"
 PROBE_USER_ID = "__emb_spike_probe__"      # --pg 探针行标记（cleanup 按 user_id 定位）
 PROBE_TITLE = "__emb_spike_probe__ material"
 REQ_TIMEOUT = 15.0  # 秒；探针要求快速失败，生产路径的 60s 不适用
