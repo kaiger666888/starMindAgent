@@ -8,6 +8,7 @@ InferenceClient 依赖本协议而非具体 SDK，便于：
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -41,6 +42,12 @@ def _shared_client():
 
 class _GatewayOverload(Exception):
     """网关过载/OOM（5xx、Error code 1210、Out of Memory）：可退避重试。"""
+
+
+def _gateway_retryable(status_code: int, body: str) -> bool:
+    """网关可重试判定（共享 helper，PITFALLS R9 建议抽共享对齐两后端）：
+    429 限流 / 5xx / 网关 OOM（"Out of Memory"、Error code 1210）。"""
+    return status_code == 429 or status_code >= 500 or "Out of Memory" in body or "1210" in body
 
 
 @runtime_checkable
@@ -244,8 +251,14 @@ class OpenAICompatibleBackend:
         # 设 LLM_THINKING=enabled 可恢复思考（深度优先）
         self.thinking_enabled = os.getenv("LLM_THINKING", "disabled").lower() in ("1", "true", "enabled", "on")
 
-    def _payload(self, messages, stream: bool) -> dict:
+    def _payload(self, messages, stream: bool,
+                 max_tokens: int | None = None,
+                 temperature: float | None = None) -> dict:
         payload = {"model": self.model, "stream": stream, "messages": messages}
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        if temperature is not None:
+            payload["temperature"] = temperature
         if not self.thinking_enabled:
             # 关闭思考：网关直接吐 content，首 token 秒回
             payload["thinking"] = {"type": "disabled"}
@@ -452,18 +465,53 @@ class OpenAICompatibleBackend:
             raise RuntimeError("extract_only produced unparseable block")
         return block
 
-    async def complete_text(self, system: str, user: str, timeout: float = 30.0) -> str:
-        """通用非流式文本生成（层摘要/画像总结等复用）。返回 message.content。"""
-        import httpx
+    async def complete_text(self, system: str, user: str, timeout: float = 30.0,
+                            max_tokens: int | None = None,
+                            temperature: float | None = 0.2) -> str:
+        """通用非流式文本生成（层摘要/画像总结/导入摘要等复用）。返回 message.content。
+
+        网关加固（PITFALLS R9/R17 实测）：
+        - 429/5xx/OOM-1210 指数退避重试（3 次尝试，2s/4s；响应带 Retry-After 时
+          取 min(header 值, 10) 覆盖该次退避），与 AnthropicBackend 对称；
+        - 不可重试错误（401/404 等）立即 raise_for_status，暴露真实状态码与响应体
+          （此前网关 500 返回 HTML 时 r.json() 抛失真的 JSONDecodeError）；
+        - 重试耗尽抛 RuntimeError（友好文案，不让原始错误裸奔）；
+        - temperature 默认 0.2 显式下发（网关默认温度使摘要输出不可复现；
+          调用方传 None 恢复网关默认）；max_tokens 透传（learning/service.py
+          传 16000 此前对本后端是潜伏 TypeError，本签名顺带修复）。
+        既有调用方按位置传 (system, user, timeout=X) 不受影响。
+        """
         payload = self._payload(
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            stream=False,
+            stream=False, max_tokens=max_tokens, temperature=temperature,
         )
-        r = await self._http.post(self.endpoint,
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-            json=payload, timeout=timeout)
-        data = r.json()
-        return data["choices"][0]["message"].get("content") or ""
+        last_err: Exception | None = None
+        for attempt in range(3):
+            r = await self._http.post(self.endpoint,
+                headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                json=payload, timeout=timeout)
+            if r.status_code == 200:
+                data = r.json()
+                return data["choices"][0]["message"].get("content") or ""
+            body = r.text[:500]
+            log.error("gateway %s -> %s: %s", self.endpoint, r.status_code, body)
+            if _gateway_retryable(r.status_code, body):
+                last_err = RuntimeError(f"gateway {r.status_code}: {body[:200]}")
+                if attempt < 2:
+                    delay = 2 ** (attempt + 1)  # 2s, 4s 指数退避
+                    retry_after = r.headers.get("Retry-After")
+                    if retry_after:
+                        try:
+                            delay = min(float(retry_after), 10.0)
+                        except ValueError:
+                            pass  # 非数字 Retry-After，退回指数值
+                    log.warning("gateway %s (attempt %d/3), retry in %.1fs "
+                                "model=%s", r.status_code, attempt + 1, delay, self.model)
+                    await asyncio.sleep(delay)
+                    continue
+                raise RuntimeError("推理服务繁忙（429/5xx 已重试），请稍后重试") from last_err
+            r.raise_for_status()  # 不可重试：立即暴露真实状态码与响应体
+        raise RuntimeError("推理服务繁忙（429/5xx 已重试），请稍后重试") from last_err
 
     async def abort(self) -> None:
         self._aborted = True
@@ -526,7 +574,8 @@ class AnthropicBackend:
             "Content-Type": "application/json",
         }
 
-    def _payload(self, messages, stream: bool, max_tokens: int | None = None) -> dict:
+    def _payload(self, messages, stream: bool, max_tokens: int | None = None,
+                 temperature: float | None = None) -> dict:
         # Anthropic 格式: system 单独字段, messages 只含 user/assistant
         #
         # -- 低内存推理策略（实测 2026-08-24）--
@@ -562,6 +611,10 @@ class AnthropicBackend:
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
         else:
             payload["thinking"] = {"type": "disabled"}
+        if temperature is not None:
+            # 显式 temperature（与 OpenAICompatibleBackend 对称，PITFALLS R17）：
+            # 网关默认温度使摘要输出不可复现；调用方可传 None 恢复网关默认。
+            payload["temperature"] = temperature
         if system.strip():
             payload["system"] = system.strip()
         return payload
@@ -641,36 +694,49 @@ class AnthropicBackend:
         return block
 
     async def complete_text(self, system: str, user: str, timeout: float = 60.0,
-                            max_tokens: int | None = None) -> str:
+                            max_tokens: int | None = None,
+                            temperature: float | None = 0.2) -> str:
         """非流式：调 /v1/messages，返回 content[0].text（跳过 thinking）。
 
-        网关 OOM/过载退避重试一次（抽取/摘要类调用短平快，重试代价低）。
+        与 OpenAICompatibleBackend 对称的网关加固：429/5xx/OOM-1210 判定用共享
+        _gateway_retryable helper，3 次尝试 + 指数退避（2s/4s；Retry-After 头取
+        min(值,10) 覆盖）+ 不可重试错误立即 raise_for_status。
+        temperature 透传进 _payload（默认 0.2，传 None 恢复网关默认）。
         max_tokens 可覆盖（长 prompt 会触发网关 thinking leak：思考吃光
         默认 8000 预算、正文 0 字，提到 16000 让正文有机会出来）。
         """
         import httpx
         payload = self._payload(
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            stream=False, max_tokens=max_tokens,
+            stream=False, max_tokens=max_tokens, temperature=temperature,
         )
-        for attempt in range(2):
+        last_err: Exception | None = None
+        for attempt in range(3):
             async with httpx.AsyncClient(timeout=timeout) as c:
                 r = await c.post(self.endpoint, headers=self._headers(), json=payload)
-                if r.status_code == 200:
-                    data = r.json()
-                    break
-                log.error("gateway %s -> %s: %s", self.endpoint,
-                          r.status_code, r.text[:500])
-                if (r.status_code >= 500 or "Out of Memory" in r.text
-                        or "1210" in r.text):
-                    if attempt == 0:
-                        import asyncio
-                        log.warning("gateway overloaded (%s), retry after 2s "
-                                    "model=%s", r.status_code, self.model)
-                        await asyncio.sleep(2)
-                        continue
-                    raise RuntimeError("推理服务当前繁忙（网关过载），请稍后重试")
-                r.raise_for_status()
+            if r.status_code == 200:
+                data = r.json()
+                break
+            body = r.text[:500]
+            log.error("gateway %s -> %s: %s", self.endpoint, r.status_code, body)
+            if _gateway_retryable(r.status_code, body):
+                last_err = RuntimeError(f"gateway {r.status_code}: {body[:200]}")
+                if attempt < 2:
+                    delay = 2 ** (attempt + 1)  # 2s, 4s 指数退避
+                    retry_after = r.headers.get("Retry-After")
+                    if retry_after:
+                        try:
+                            delay = min(float(retry_after), 10.0)
+                        except ValueError:
+                            pass
+                    log.warning("gateway %s (attempt %d/3), retry in %.1fs "
+                                "model=%s", r.status_code, attempt + 1, delay, self.model)
+                    await asyncio.sleep(delay)
+                    continue
+                raise RuntimeError("推理服务繁忙（429/5xx 已重试），请稍后重试") from last_err
+            r.raise_for_status()  # 不可重试：立即暴露真实状态码与响应体
+        else:
+            raise RuntimeError("推理服务繁忙（429/5xx 已重试），请稍后重试") from last_err
         # Anthropic 响应: content 是数组,含 {type: "thinking"|"text", text: "..."}
         content = data.get("content", [])
         for block in content:
