@@ -293,6 +293,11 @@ async def get_material_context_detail(material_id: str, query: str, max_chars: i
         if not mat:
             return empty
         plain = mat.content_plain or ""
+    # Phase 3 dispatch：chunk 化材料（工程导入）走混合检索（词法+向量 RRF，可降级），
+    # 签名与返回形状不变；无 chunk 的 md 材料走下方原词法路径，行为与从前完全一致。
+    from app.learning.retrieval import context_from_chunks, has_chunks
+    if await has_chunks(material_id):
+        return await context_from_chunks(material_id, query, max_chars)
     if not plain:
         return empty
     # 按句/段切分

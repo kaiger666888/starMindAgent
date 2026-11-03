@@ -226,6 +226,32 @@ def default_embedder() -> EmbeddingClient | NullEmbedder:
     return _default_embedder
 
 
+_retrieval_embedder: EmbeddingClient | NullEmbedder | None = None
+
+
+def retrieval_embedder() -> EmbeddingClient | NullEmbedder:
+    """检索向量腿专用客户端（独立缓存）。
+
+    风险表缓解：端点宕机/网络抖动不让检索变慢——max_retries 收紧为 1、timeout 15s，
+    失败即降级词法（写路径 default_embedder 保持 3 次/60s）。未配置端点 → 复用
+    NullEmbedder 语义（available=False，门控在 retrieval.py 侧）。
+    """
+    global _retrieval_embedder
+    if _retrieval_embedder is None:
+        if not settings.embedding_base_url:
+            _retrieval_embedder = NullEmbedder()
+        else:
+            _retrieval_embedder = EmbeddingClient(
+                base_url=settings.embedding_base_url,
+                api_key=settings.embedding_api_key,
+                model=settings.embedding_model,
+                batch_size=8,
+                max_retries=1,
+                timeout=15.0,
+            )
+    return _retrieval_embedder
+
+
 async def embed_missing_chunks(
     material_id: str, *, batch_size: int = 32, model: str | None = None
 ) -> int:
