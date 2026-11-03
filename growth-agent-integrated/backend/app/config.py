@@ -45,6 +45,10 @@ class Settings:
     ingest_max_llm_calls: int = int(os.getenv("INGEST_MAX_LLM_CALLS", "50"))
     ingest_llm_concurrency: int = int(os.getenv("INGEST_LLM_CONCURRENCY", "2"))
     ingest_chunk_max_chars: int = int(os.getenv("INGEST_CHUNK_MAX_CHARS", "1600"))
+    # P2 chunker 降级参数（P1 未交付，grep 确认缺失后按 P1 模式补）
+    ingest_chunk_min_chars: int = int(os.getenv("INGEST_CHUNK_MIN_CHARS", "200"))
+    ingest_chunk_line_window: int = int(os.getenv("INGEST_CHUNK_LINE_WINDOW", "80"))
+    ingest_chunk_line_overlap: int = int(os.getenv("INGEST_CHUNK_LINE_OVERLAP", "10"))
     ingest_embed_batch: int = int(os.getenv("INGEST_EMBED_BATCH", "32"))
     ingest_summary_timeout_s: float = float(os.getenv("INGEST_SUMMARY_TIMEOUT_S", "120"))
     ingest_upload_max_bytes: int = int(os.getenv("INGEST_UPLOAD_MAX_BYTES", str(200 * 1024 * 1024)))
