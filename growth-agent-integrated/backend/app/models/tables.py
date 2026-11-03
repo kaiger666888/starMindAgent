@@ -20,6 +20,12 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 # sqlite 兼容：JSONB/UUID 是 PG 方言类型，sqlite 编译不了 create_all
 _JSONB = JSONB().with_variant(JSON(), "sqlite")
 _UUID = UUID(as_uuid=False).with_variant(String(36), "sqlite")
+# 向量列变体（PITFALLS R14）：pgvector VECTOR 是 PG 方言类型，sqlite 下
+# create_all 编译为 JSON 不崩。有意偏离 ARCHITECTURE.md「embedding 不进 ORM」
+# 注记——roadmap 成功标准 3 与 Phase 1 计划锁定 with_variant 方案。
+# pgvector 的 bind_processor 直接序列化 Python list（asyncpg 下无需 register_vector）。
+from pgvector.sqlalchemy import VECTOR  # noqa: E402
+_VECTOR = VECTOR(1024).with_variant(JSON(), "sqlite")
 
 
 class Base(DeclarativeBase):
@@ -248,3 +254,146 @@ class LearningMaterial(Base):
     content_plain: Mapped[str] = mapped_column(Text, nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+# ---------------------------------------------------------------------------
+# 代码工程导入（010 迁移）：project = 1 份特殊 learning_material（content=综合报告）
+#   + code_project 元数据行；文件级分块落 knowledge_chunk（module_path/symbol_name 定位）。
+# 列与 migrations/010_code_project.sql 逐列一一对应。
+# ---------------------------------------------------------------------------
+class CodeProject(Base):
+    __tablename__ = "code_project"
+    project_id: Mapped[str] = mapped_column(_UUID, primary_key=True, default=_uuid)
+    material_id: Mapped[str] = mapped_column(
+        ForeignKey("learning_material.material_id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("app_user.user_id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    source_type: Mapped[str] = mapped_column(Text, nullable=False, default="zip")
+    source_ref: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
+    # 导入任务进度（PITFALLS R3：进度读 DB 不读内存，--reload 重启可恢复）
+    stage_progress: Mapped[dict] = mapped_column(_JSONB, nullable=False, default=dict)
+    stats: Mapped[dict] = mapped_column(_JSONB, nullable=False, default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+    session_id: Mapped[str | None] = mapped_column(_UUID)  # 无 FK，与 concept_edge 同约定
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','walking','chunking','embedding','summarizing',"
+            "'synthesizing','extracting','planning','done','failed','cancelled')",
+            name="ck_project_status",
+        ),
+        Index("idx_code_project_material", "material_id", unique=True),
+        Index("idx_code_project_user", "user_id", "created_at"),
+    )
+
+
+class ProjectFile(Base):
+    __tablename__ = "project_file"
+    file_id: Mapped[str] = mapped_column(_UUID, primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("code_project.project_id", ondelete="CASCADE"), nullable=False
+    )
+    rel_path: Mapped[str] = mapped_column(Text, nullable=False)
+    module_path: Mapped[str] = mapped_column(Text, nullable=False, default=".")
+    language: Mapped[str | None] = mapped_column(String(32))
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sha1: Mapped[str] = mapped_column(String(40), nullable=False)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    summary: Mapped[str | None] = mapped_column(Text)
+    is_summarized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "rel_path", name="uq_project_file"),
+        Index("idx_project_file_module", "project_id", "module_path"),
+    )
+
+
+class ProjectModule(Base):
+    __tablename__ = "project_module"
+    module_id: Mapped[str] = mapped_column(_UUID, primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("code_project.project_id", ondelete="CASCADE"), nullable=False
+    )
+    module_path: Mapped[str] = mapped_column(Text, nullable=False)
+    file_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    summary: Mapped[str | None] = mapped_column(Text)
+    # 命中机制清单：[{name, files, evidence}]，map-reduce 的 map 层产物
+    mechanisms: Mapped[list] = mapped_column(_JSONB, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "module_path", name="uq_project_module"),
+    )
+
+
+class ExploreRoute(Base):
+    __tablename__ = "explore_route"
+    route_id: Mapped[str] = mapped_column(_UUID, primary_key=True, default=_uuid)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("code_project.project_id", ondelete="CASCADE"), nullable=False
+    )
+    plan_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    rationale: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("project_id", name="uq_route_project"),
+    )
+
+
+class ExploreRouteLevel(Base):
+    __tablename__ = "explore_route_level"
+    id: Mapped[str] = mapped_column(_UUID, primary_key=True, default=_uuid)
+    route_id: Mapped[str] = mapped_column(
+        ForeignKey("explore_route.route_id", ondelete="CASCADE"), nullable=False
+    )
+    level_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    guiding_question: Mapped[str] = mapped_column(Text, nullable=False)
+    target_concept_ids: Mapped[list] = mapped_column(_JSONB, nullable=False, default=list)
+    target_concept_names: Mapped[list] = mapped_column(_JSONB, nullable=False, default=list)
+    root_qa_id: Mapped[str | None] = mapped_column(_UUID)  # 无 FK，路线层点击后才挂 QA 树
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint("route_id", "level_index", name="uq_route_level"),
+    )
+
+
+class KnowledgeChunk(Base):
+    """knowledge_chunk ORM（009 迁移 + 010 增列）：首个向量列模型。
+
+    embedding 用 _VECTOR 变体：PG 下 vector(1024)，sqlite 下 JSON（create_all 不崩）。
+    写入路径（Phase 3）直接绑定 Python list，pgvector bind_processor 序列化。
+    """
+    __tablename__ = "knowledge_chunk"
+    id: Mapped[int] = mapped_column(
+        # BigInteger 在 sqlite 非 rowid 别名（NOT NULL 失败）：sqlite 降级 Integer 自增，
+        # PG 生产由 009 迁移的 BIGSERIAL 接管，ORM 类型不影响 PG。
+        BigInteger().with_variant(Integer(), "sqlite"),
+        primary_key=True, autoincrement=True,
+    )
+    material_id: Mapped[str] = mapped_column(
+        ForeignKey("learning_material.material_id", ondelete="CASCADE"), nullable=False
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    chunk_type: Mapped[str] = mapped_column(String(32), nullable=False, default="doc")
+    source_path: Mapped[str | None] = mapped_column(String(512))
+    language: Mapped[str | None] = mapped_column(String(32))
+    embedding: Mapped[list | None] = mapped_column(_VECTOR)
+    embed_model: Mapped[str] = mapped_column(String(64), nullable=False, default="bge-m3")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("material_id", "chunk_index"),  # 009 已有，同形状
+    )

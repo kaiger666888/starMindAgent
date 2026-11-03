@@ -11,3 +11,7 @@ pytest-asyncio>=0.23
 aiosqlite>=0.19
 
 jieba>=0.42
+# 向量列类型（pgvector.sqlalchemy.VECTOR，Phase 3 复用）+ LLM 网关 HTTP 客户端
+# （inference/backend.py 函数内延迟 import httpx，真实 LLM 路径缺它运行时 ImportError）
+pgvector>=0.5
+httpx>=0.27
