@@ -73,7 +73,8 @@ starMindAgent (sMA) 是一个「概念探索式学习智能体」：用户提问
 | 工程解析 = 静态分块 + LLM 分层摘要 两段式 | 静态分块确定性、可测试；LLM 只做提炼，控制成本 | — Pending |
 | 探索路线按认知心理学分层（全景→子系统→机制→细节） | 符合图式构建自顶向下 + ZPD 渐进 | — Pending |
 | 概念以 origin='domain_graph' 或新 origin 落入现有概念图 | 复用三态视图/合并/探索计数全套机制 | — Pending |
-| 真实 Embedder（bge-m3 或 OpenAI 兼容 embedding 接口） | 一次性升级检索 + 归一化两处 | — Pending |
+| 真实 Embedder（bge-m3 或 OpenAI 兼容 embedding 接口） | 一次性升级检索 + 归一化两处 | Spike 实测（P3, 2026-11-03）：本地无可用端点——EMBEDDING_BASE_URL 未配置、higress 网关 /embeddings 返回 404（无 embeddings 路由）、LLM_API_KEY 轮换中不可用、Ollama 未启动 → `available:false, fallback:none`（降级合法，NullEmbedder 纯词法常驻）；维度/批量上限待端点接入后复跑 `python scripts/embedding_spike.py --json` 实测 |
+| 向量绑定选型：pgvector pip 包（ORM） vs 裸 SQL `CAST(:v AS vector)` | STACK.md §4 预判 ORM 路径可行；asyncpg 无需 register_vector | Spike --pg 实测（PG16 growth_agent_test）：`orm_bind: pass`（VECTOR bind_processor 写入 + cosine_distance 查询，自距离 0.0）且 `cast_literal: pass`（双双可行）→ **选 ORM 路径**为主链路，CAST 仅作文档化兜底；探针事务回滚零残留 |
 
 ## Evolution
 
