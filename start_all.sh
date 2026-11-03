@@ -35,11 +35,14 @@ listening() { netstat -ano | grep "LISTENING" | grep -qE "[:.]$1\b"; }
 if listening 8000; then
   log "后端 :8000 已在监听，跳过"
 else
+  # 密钥从仓库根 .env.local 加载（文件已被 .gitignore 忽略）；env 已有则直接用；
+  # 两者皆无即明确报错退出（fail-fast），严禁硬编码进脚本（旧 key 已泄露进 git 历史）
+  [ -f "$ROOT/.env.local" ] && . "$ROOT/.env.local"
+  : "${LLM_API_KEY:?LLM_API_KEY 未设置：请在环境变量中提供该值，或写入仓库根 .env.local（已被 .gitignore 忽略，严禁提交）。旧 key 已泄露，见 .planning/STATE.md}"
   # LLM 网关选择固化（与 start_backend.sh 一致）：higress openai 兼容
   export LLM_BACKEND=openai
   export LLM_BASE_URL=https://higress.devops.ecp.digitalvolvo.com/gateway/v1
-  export LLM_API_KEY=4375b0f1-b3a6-46f9-9421-e1897c12aca8
-  export LLM_MODEL=glm
+  export LLM_MODEL=deepseek-v4.1-flash
   cd "$ROOT/growth-agent-integrated/backend"
   nohup python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 \
     > /tmp/starMind_backend.log 2>&1 &

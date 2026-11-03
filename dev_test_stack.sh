@@ -31,7 +31,7 @@ for i in $(seq 1 12); do
   sleep 10
 done
 
-# -- 2. 测试库 + 表结构（幂等：库存在则跳过建库；qa_session 表存在则跳过迁移） --
+# -- 2. 测试库 + 表结构（幂等：库存在则跳过建库；迁移全幂等，每次启动无条件应用）--
 if ! docker exec "$DB_CONTAINER" psql -U dev -d postgres -tAc \
      "SELECT 1 FROM pg_database WHERE datname='$TEST_DB'" | grep -q 1; then
   docker exec "$DB_CONTAINER" psql -U dev -d postgres -c "CREATE DATABASE $TEST_DB"
@@ -40,17 +40,14 @@ else
   log "测试库 $TEST_DB 已存在"
 fi
 
-if ! docker exec "$DB_CONTAINER" psql -U dev -d "$TEST_DB" -tAc \
-     "SELECT 1 FROM information_schema.tables WHERE table_name='qa_session'" | grep -q 1; then
-  for sql in "$ROOT"/growth-agent-integrated/backend/migrations/0*.sql; do
-    docker exec -i "$DB_CONTAINER" psql -U dev -d "$TEST_DB" -v ON_ERROR_STOP=1 -f - < "$sql" \
-      && log "迁移已应用: $(basename "$sql")" \
-      || { log "迁移失败: $sql"; exit 1; }
-  done
-  log "测试库表结构初始化完成"
-else
-  log "测试库表结构已就绪，跳过迁移"
-fi
+# 无条件重放全部迁移（每个文件全幂等，重放代价毫秒级）：
+# 原先「qa_session 表存在则跳过」的门控会让新增迁移（如 010）在已有库上永不执行。
+for sql in "$ROOT"/growth-agent-integrated/backend/migrations/0*.sql; do
+  docker exec -i "$DB_CONTAINER" psql -U dev -d "$TEST_DB" -v ON_ERROR_STOP=1 -f - < "$sql" \
+    && log "迁移已应用(幂等): $(basename "$sql")" \
+    || { log "迁移失败: $sql"; exit 1; }
+done
+log "测试库表结构就绪（迁移已幂等应用）"
 
 # 端口占用检查：必须词边界匹配（":5266.*" 会误命中 :5266xx 这类长端口）
 listening() { netstat -ano | grep "LISTENING" | grep -qE "[:.]$1\b"; }
@@ -59,10 +56,13 @@ listening() { netstat -ano | grep "LISTENING" | grep -qE "[:.]$1\b"; }
 if listening $BACKEND_PORT; then
   log "测试后端 :$BACKEND_PORT 已在监听，跳过"
 else
+  # 密钥从仓库根 .env.local 加载（文件已被 .gitignore 忽略）；env 已有则直接用；
+  # 两者皆无即明确报错退出（fail-fast），严禁硬编码进脚本（旧 key 已泄露进 git 历史）
+  [ -f "$ROOT/.env.local" ] && . "$ROOT/.env.local"
+  : "${LLM_API_KEY:?LLM_API_KEY 未设置：请在环境变量中提供该值，或写入仓库根 .env.local（已被 .gitignore 忽略，严禁提交）。旧 key 已泄露，见 .planning/STATE.md}"
   export LLM_BACKEND=openai
   export LLM_BASE_URL=https://higress.devops.ecp.digitalvolvo.com/gateway/v1
-  export LLM_API_KEY=4375b0f1-b3a6-46f9-9421-e1897c12aca8
-  export LLM_MODEL=glm
+  export LLM_MODEL=deepseek-v4.1-flash
   export DATABASE_URL="postgresql+asyncpg://dev:dev@localhost:5432/$TEST_DB"
   cd "$ROOT/growth-agent-integrated/backend"
   find app -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
