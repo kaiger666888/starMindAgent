@@ -221,6 +221,29 @@ async def _backfill_l0_concepts(qa_id: str | None, cids: list[str]) -> None:
 # S6 阶段入口
 # ---------------------------------------------------------------------------
 
+class _BudgetJudge:
+    """预算感知灰区判定（SYN-04 全管线硬帽：judge 直呼 complete_text 也必须过账本）。
+
+    normalization.LLMJudge 是 QA 链路既有组件（P4 不可改），它绕过 call_llm 直调
+    后端 —— extract 阶段用本包装替身（超帽/账本耗尽 → MockLLMJudge，与 call_llm
+    同语义），扣账口径与全管线一致 = complete_text 次数。
+    """
+
+    def __init__(self, ledger, inner=None):
+        from app.concept.normalization import LLMJudge, MockLLMJudge
+
+        self._ledger = ledger
+        self._inner = inner if inner is not None else LLMJudge()
+        self._mock = MockLLMJudge()
+
+    async def judge(self, candidate_name, candidate_canonical, matched_alias, similarity):
+        if not self._ledger.try_consume(1):
+            return await self._mock.judge(candidate_name, candidate_canonical,
+                                          matched_alias, similarity)
+        return await self._inner.judge(candidate_name, candidate_canonical,
+                                       matched_alias, similarity)
+
+
 async def extract_stage(project_id: str, ctx: dict, *, cancel_check,
                         ledger, sem, progress_cb) -> dict:
     """S6 概念入图。永不抛 LLM 异常（fallback_top 兜底）；DB 异常仍向上抛。
@@ -277,8 +300,12 @@ async def extract_stage(project_id: str, ctx: dict, *, cancel_check,
         items = fallback_top(candidates, n=min(8, max(0, quota - n0)))  # SYN-04 兜底
 
     # —— 逐项 normalize（域 guard 生效；配额用尽即停）——
-    from app.concept.normalization import normalizer
+    from app.concept.normalization import ConceptNormalizer, normalizer
     from app.schemas import ConceptItem
+
+    # 预算感知 judge（QA 链路复用面不动：normalizer 单例不换，extract 用局部实例）
+    stage_normalizer = ConceptNormalizer(embedder=normalizer.embedder,
+                                         judge=_BudgetJudge(ledger))
 
     name_to_id: dict[str, str] = {}
     alias_to_id: dict[str, str] = {}
@@ -297,7 +324,7 @@ async def extract_stage(project_id: str, ctx: dict, *, cancel_check,
         try:
             ci = ConceptItem(name=name, aliases=[str(a) for a in (it.get("aliases") or [])],
                              confidence=_item_confidence(it))
-            resolved = await normalizer.normalize(ci, qa_id, session_id, domain_tag=tag)
+            resolved = await stage_normalizer.normalize(ci, qa_id, session_id, domain_tag=tag)
         except Exception as e:  # noqa: BLE001 —— 单项失败不阻断（与 _extract_concepts_from_material 同语义）
             log.warning("normalize %s failed: %s", name, e)
             continue
