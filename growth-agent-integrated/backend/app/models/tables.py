@@ -343,6 +343,8 @@ class ExploreRoute(Base):
     )
     plan_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     rationale: Mapped[str | None] = mapped_column(Text)
+    # 011：路线来源（'llm' | 'template'）——LLM 失败模板兜底的可验证判据（MH-2）
+    planner: Mapped[str] = mapped_column(Text, nullable=False, default="llm")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
@@ -363,6 +365,9 @@ class ExploreRouteLevel(Base):
     target_concept_names: Mapped[list] = mapped_column(_JSONB, nullable=False, default=list)
     root_qa_id: Mapped[str | None] = mapped_column(_UUID)  # 无 FK，路线层点击后才挂 QA 树
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 011：R1–R5 扩展载荷（questions/teaser/pretest/answer_len_cap/started_qa），
+    # 形状见 .planning/phases/5-exploration-route/PLAN.md「payload 形状」节
+    payload: Mapped[dict] = mapped_column(_JSONB, nullable=False, default=dict)
 
     __table_args__ = (
         UniqueConstraint("route_id", "level_index", name="uq_route_level"),
