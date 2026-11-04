@@ -82,3 +82,184 @@ async def get_material(material_id: str):
         "content_plain": mat.content_plain,
         "qa_id": str(qa) if qa else None,
     }
+
+
+# ============================================================================
+# 工程导入（Phase 2：zip/本地目录 → 安全遍历 → AST 分块，零 LLM；进度可查/可取消/失败可重试）
+# 只追加段：不改动上方 import/upload/materials 端点（P2 文件所有权契约）
+# ============================================================================
+
+import os
+from pathlib import Path
+
+from fastapi.responses import JSONResponse
+
+from app.config import settings
+
+
+class LocalImportRequest(BaseModel):
+    user_id: str
+    path: str
+    name: Optional[str] = None
+
+
+def _upload_dir() -> Path:
+    """上传 zip 落盘目录（INGEST_UPLOAD_DIR，缺省 backend/data/ingest_uploads）。
+    函数形式便于测试 monkeypatch 重定向 tmp_path（settings 是 frozen dataclass）。"""
+    return Path(settings.ingest_upload_dir).resolve()
+
+
+def _max_upload_bytes() -> int:
+    """上传 zip 大小帽（PITFALLS R13：传输帽）。测试 monkeypatch 用小值验证 413。"""
+    return int(getattr(settings, "ingest_upload_max_bytes", 200 * 1024 * 1024))
+
+
+def _upload_zip_path(project_id: str) -> Path:
+    return _upload_dir() / f"{project_id}.zip"
+
+
+def _zip_display_name(filename: Optional[str]) -> str:
+    if filename:
+        base = Path(filename).name
+        if base.lower().endswith(".zip") and len(base) > 4:
+            return base[:-4]
+        return base
+    return "zip-import"
+
+
+@router.post("/import-project")
+async def import_project_zip(user_id: str = Query(...), file: UploadFile = File(...)):
+    """上传工程 zip → 校验（大小帽/PK 魔数）→ 落盘（retry 跨重启重读）→ 建项目 → 提交 → 202。"""
+    from app.ingest import jobs
+    from app.ingest.runner import ZipSource, get_ingest_runner
+
+    max_bytes = _max_upload_bytes()
+    buf = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)  # 1MB 块流式计数，超帽即断（不全量读入）
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"zip exceeds ingest upload limit ({max_bytes} bytes)",
+            )
+    data = bytes(buf)
+    if data[:4] not in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+        raise HTTPException(status_code=400, detail="not a zip file (missing PK magic)")
+
+    pid, mid = await jobs.create_project(
+        user_id, _zip_display_name(file.filename), "zip", file.filename or ""
+    )
+    try:
+        updir = _upload_dir()
+        updir.mkdir(parents=True, exist_ok=True)
+        _upload_zip_path(pid).write_bytes(data)
+    except OSError as e:
+        await jobs.set_failed(pid, f"walking: persist upload failed: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=500, detail="failed to persist uploaded zip") from e
+
+    get_ingest_runner().submit(pid, ZipSource(data=data))
+    return JSONResponse(
+        status_code=202,
+        content={"project_id": pid, "material_id": mid, "status": "pending"},
+    )
+
+
+@router.post("/import-project-local")
+async def import_project_local(req: LocalImportRequest):
+    """本地目录导入（dev 便利，单租户可信）→ 202。"""
+    from app.ingest import jobs
+    from app.ingest.runner import LocalSource, get_ingest_runner
+
+    if not os.path.isdir(req.path):
+        raise HTTPException(status_code=400, detail=f"not a directory: {req.path}")
+    name = req.name or Path(req.path).name or "local-import"
+    pid, mid = await jobs.create_project(req.user_id, name, "local_path", req.path)
+    get_ingest_runner().submit(pid, LocalSource(root=req.path))
+    return JSONResponse(
+        status_code=202,
+        content={"project_id": pid, "material_id": mid, "status": "pending"},
+    )
+
+
+@router.get("/projects")
+async def list_projects(user_id: str = Query(...)):
+    """用户工程列表（前端刷新后找回进行中项目）。"""
+    from app.ingest import jobs
+
+    return await jobs.list_projects(user_id)
+
+
+@router.get("/projects/{project_id}/status")
+async def project_status(project_id: str):
+    """进度查询：只读 DB 不读内存（OPS-03）。非终态 202，终态 200，无此行 404。"""
+    from app.ingest import jobs
+
+    row = await jobs.get_project(project_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    body = {
+        "project_id": str(row.project_id),
+        "material_id": str(row.material_id),
+        "status": row.status,
+        "stage_progress": dict(row.stage_progress or {}),
+        "stats": dict(row.stats or {}),
+        "error": row.error,
+    }
+    if row.status in jobs.TERMINAL:
+        return JSONResponse(status_code=200, content=body)
+    return JSONResponse(status_code=202, content=body)
+
+
+@router.post("/projects/{project_id}/cancel")
+async def cancel_project(project_id: str):
+    """协作取消：活任务置标记（滞后≤1 文件）；无活任务且非终态 → 直接落 cancelled；已终态 → 409。"""
+    from app.ingest import jobs
+    from app.ingest.runner import get_ingest_runner
+
+    row = await jobs.get_project(project_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    if row.status in jobs.TERMINAL:
+        raise HTTPException(status_code=409, detail=f"project already terminal: {row.status}")
+    live = await get_ingest_runner().cancel(project_id)
+    if not live:
+        # 无活任务（进程重启丢任务/尚未调度）：直接落 cancelled（不依赖内存态，OPS-03）
+        await jobs.set_cancelled(project_id)
+    return {"project_id": project_id, "status": "cancelled"}
+
+
+@router.post("/projects/{project_id}/retry")
+async def retry_project(project_id: str):
+    """重试：仅 failed/cancelled → 409 否则。zip 从落盘文件重读（跨重启续传），local 重 walk。"""
+    from app.ingest import jobs
+    from app.ingest.runner import LocalSource, ZipSource, get_ingest_runner
+
+    row = await jobs.get_project(project_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    if row.status not in ("failed", "cancelled"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"retry only allowed from failed/cancelled, got: {row.status}",
+        )
+    if row.source_type == "zip":
+        zp = _upload_zip_path(str(row.project_id))
+        if not zp.exists():
+            raise HTTPException(
+                status_code=409, detail="uploaded zip missing on disk; re-import required"
+            )
+        source: "ZipSource | LocalSource" = ZipSource(data=zp.read_bytes())
+    elif row.source_type == "local_path":
+        if not os.path.isdir(row.source_ref or ""):
+            raise HTTPException(status_code=400, detail=f"source directory not found: {row.source_ref}")
+        source = LocalSource(root=row.source_ref)
+    else:
+        raise HTTPException(status_code=409, detail=f"unknown source_type: {row.source_type}")
+
+    get_ingest_runner().submit(str(row.project_id), source)
+    return JSONResponse(
+        status_code=202, content={"project_id": str(row.project_id), "status": "pending"}
+    )

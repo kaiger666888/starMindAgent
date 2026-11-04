@@ -42,6 +42,11 @@ async def lifespan(app: FastAPI):
             log.info("seeded %d preset concepts", cnt)
     except Exception as e:
         log.warning("seed preset failed: %s", e)
+    # 工程导入孤儿回收：启动时必无活任务，非终态 code_project 一律标 failed（--reload/崩溃残留）
+    from app.ingest import jobs as ingest_jobs
+    n = await ingest_jobs.sweep_orphans()
+    if n:
+        log.warning("orphan ingest jobs marked failed: %d", n)
     yield
     # 关闭：优雅停机
     if h.pool:

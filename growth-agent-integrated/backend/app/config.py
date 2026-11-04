@@ -52,6 +52,11 @@ class Settings:
     ingest_embed_batch: int = int(os.getenv("INGEST_EMBED_BATCH", "32"))
     ingest_summary_timeout_s: float = float(os.getenv("INGEST_SUMMARY_TIMEOUT_S", "120"))
     ingest_upload_max_bytes: int = int(os.getenv("INGEST_UPLOAD_MAX_BYTES", str(200 * 1024 * 1024)))
+    # P2 补：上传 zip 落盘目录（retry 跨重启重读的持久化位置；grep 确认 P1 未交付后追加）
+    ingest_upload_dir: str = os.getenv(
+        "INGEST_UPLOAD_DIR",
+        os.path.join(os.path.dirname(__file__), "..", "data", "ingest_uploads"),
+    )
 
     # —— Embedding（Phase 3 消费；未配置 base_url 时后端退 NullEmbedder，词法检索独立可用）——
     embedding_base_url: str = os.getenv("EMBEDDING_BASE_URL", "")
