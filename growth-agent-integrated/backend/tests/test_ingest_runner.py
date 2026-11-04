@@ -128,13 +128,16 @@ async def test_full_ingest_zero_llm(mem_db, mini_repo_zip_bytes, monkeypatch):
 
 
 async def test_no_llm_imports():
-    """静态扫描：app/ingest/*.py 源码无推理模块引用字面量（grep 等价断言）。"""
+    """静态扫描（P4 收窄）：零 LLM 阶段 walker/chunker/redact/jobs 无推理模块引用字面量。
+
+    llm_gateway 是 ingest 包唯一合法引用方（P4 Task 1 契约），不在扫描名单。
+    """
     ingest_dir = Path(runner_mod.__file__).parent
     offenders = []
-    for f in sorted(ingest_dir.glob("*.py")):
-        src = f.read_text(encoding="utf-8")
+    for name in ("walker.py", "chunker.py", "redact.py", "jobs.py"):
+        src = (ingest_dir / name).read_text(encoding="utf-8")
         if re.search(r"complete_text|default_backend", src):
-            offenders.append(f.name)
+            offenders.append(name)
     assert offenders == []
 
 

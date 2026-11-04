@@ -126,9 +126,36 @@ def parse_json_array(raw: str) -> list[dict] | None:
 
     REUSED：from app.learning.service import _parse_items_lenient（import 复用不复制，
     P3/P2 已验证的容错解析 —— 整体解析失败逐项抢救，坏项丢弃）。
+    注意：_parse_items_lenient 只保留含 "name" 键的项（概念精判契约）；文件批摘要等
+    {"path","summary"} 键数组走下方同款容错的通用路径（剥围栏 → 提取 [...] → 逐项抢救）。
     """
     from app.learning.service import _parse_items_lenient
-    return _parse_items_lenient(raw)
+    items = _parse_items_lenient(raw)
+    if items is not None:
+        return items
+    if not raw:
+        return None
+    cleaned = re.sub(r"^```(?:json)?\s*", "", raw.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```\s*$", "", cleaned).strip()
+    m = re.search(r"\[[\s\S]*\]", cleaned)
+    if not m:
+        return None
+    body = m.group(0)
+    try:
+        arr = json.loads(body)
+        if isinstance(arr, list):
+            return [it for it in arr if isinstance(it, dict)] or None
+    except json.JSONDecodeError:
+        pass
+    items = []
+    for om in re.finditer(r"\{[^{}]*\}", body):
+        try:
+            it = json.loads(om.group(0))
+            if isinstance(it, dict):
+                items.append(it)
+        except json.JSONDecodeError:
+            continue
+    return items or None
 
 
 def parse_json_object(raw: str) -> dict | None:

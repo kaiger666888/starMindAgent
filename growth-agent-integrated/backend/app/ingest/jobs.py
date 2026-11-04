@@ -215,6 +215,45 @@ async def load_file_rows(project_id: str) -> dict[str, dict]:
         }
 
 
+async def load_file_rows_full(project_id: str) -> list[dict]:
+    """全部列投影（P4 S4 摘要阶段输入）：sorted by rel_path 的文件行 dict 列表。
+
+    返回 [{rel_path, module_path, language, size_bytes, sha1, chunk_count,
+           summary, is_summarized}]（is_summarized 恒 bool）。
+    """
+    async with session_scope() as s:
+        rows = (await s.execute(
+            select(ProjectFile)
+            .where(ProjectFile.project_id == project_id)
+            .order_by(ProjectFile.rel_path)
+        )).scalars().all()
+        return [
+            {
+                "rel_path": r.rel_path, "module_path": r.module_path,
+                "language": r.language, "size_bytes": r.size_bytes, "sha1": r.sha1,
+                "chunk_count": r.chunk_count, "summary": r.summary,
+                "is_summarized": bool(r.is_summarized),
+            }
+            for r in rows
+        ]
+
+
+async def load_file_head_chunks(material_id: str, rel_path: str, limit: int = 2) -> list[str]:
+    """某文件已落库的 chunk 内容（P4 摘要防御兜底：ctx entries 缺失时取这里）。
+
+    chunk_index 升序取前 limit 条（文件头部），空列表 = 该文件无 chunk。
+    """
+    async with session_scope() as s:
+        rows = (await s.execute(
+            select(KnowledgeChunk.content)
+            .where(KnowledgeChunk.material_id == material_id,
+                   KnowledgeChunk.source_path == rel_path)
+            .order_by(KnowledgeChunk.chunk_index)
+            .limit(limit)
+        )).scalars().all()
+        return list(rows)
+
+
 async def delete_file_chunks(material_id: str, rel_path: str) -> int:
     """删某文件已写的 chunk 行（重切幂等：sha1 变更 / 部分写入重试前调用）。"""
     async with session_scope() as s:
