@@ -252,9 +252,12 @@ class ConceptNormalizer:
                 | ConceptNode.aliases.op('@>')(cast(literal(_json.dumps([name])), JSONB))
             )
             if domain_tag is not None:
-                # P4 域 guard（PG 分支）：异 project:* 行被排除
+                # P4 域 guard（PG 分支）：异 project:* 行被排除。
+                # is_not(None) 前置：SQL 三值逻辑下 NULL LIKE 'project:%' 为 NULL，
+                # 不加会让 NULL 域（preset）行也被误排除（PG16 opt-in 实测抓到）。
                 cond = cond & ~(
-                    ConceptNode.domain_tag.like("project:%")
+                    ConceptNode.domain_tag.is_not(None)
+                    & ConceptNode.domain_tag.like("project:%")
                     & (ConceptNode.domain_tag != domain_tag)
                 )
             row = (

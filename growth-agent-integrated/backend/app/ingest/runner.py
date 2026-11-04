@@ -7,9 +7,10 @@
   已写入的行保留（与 sha1 续传语义一致）；不 task.cancel()，避免打断 DB 写。
 - 失败语义照 ARCHITECTURE 失败表：单文件读/切异常 → skip + 记 skipped 不中止；
   只有 walker 级防护（ZipBombError 等）与 DB 错误才置 failed，error 列存「阶段名 + 原因」（ING-05）。
-- CPU 密集段（遍历/切分）一律 asyncio.to_thread（PITFALLS R2）。
-- 零 LLM：embedding/summarizing/synthesizing/extracting/planning 为 no-op 桩
-  （stage_progress 标 skipped_phase3/skipped_phase4），Phase 3/4 接管；本包不 import app.inference。
+- CPU 密集段（遍历/切分/候选生成）一律 asyncio.to_thread（PITFALLS R2）。
+- 零 LLM 契约（P4 收窄）：walker/chunker/redact/jobs 四文件不触推理模块；
+  S4-S6 经 llm_gateway（全包唯一 app.inference 引用方）走预算内 LLM，全兜底永不置 failed；
+  S7 planning 仍为桩（skipped_phase5，P5 接管）。
 """
 from __future__ import annotations
 
@@ -19,8 +20,10 @@ from dataclasses import dataclass
 
 from sqlalchemy import select
 
+from app.config import settings
 from app.db import session_scope
 from app.ingest import jobs
+from app.ingest import llm_gateway
 from app.ingest.chunker import ChunkerConfig, chunk_file
 from app.ingest.redact import redact_content
 from app.ingest.walker import FileEntry, IngestLimits, walk_local, walk_zip
@@ -77,6 +80,9 @@ class IngestRunner:
         stage = "pending"
         ctx: dict = {}
         try:
+            # P4 装配：预算账本 + LLM 并发门（每工程一次，跨阶段共享）
+            ctx["ledger"] = llm_gateway.BudgetLedger.from_settings()
+            ctx["sem"] = asyncio.Semaphore(int(getattr(settings, "ingest_llm_concurrency", 2)))
             for stage in jobs.STAGES:
                 if self._is_cancelled(project_id):
                     await jobs.set_cancelled(project_id)
@@ -88,14 +94,21 @@ class IngestRunner:
                     await self._stage_chunking(project_id, ctx)
                 elif stage == "embedding":
                     await self._stage_embedding(project_id)
+                elif stage == "summarizing":
+                    await self._stage_summarizing(project_id, ctx)
+                elif stage == "synthesizing":
+                    await self._stage_synthesizing(project_id, ctx)
+                elif stage == "extracting":
+                    await self._stage_extracting(project_id, ctx)
                 else:
-                    await self._stage_stub(project_id, stage)
+                    await self._stage_stub(project_id, stage, tag="skipped_phase5")
                 if self._is_cancelled(project_id):
                     # 取消发生在阶段中途：该阶段不标 done，直接落 cancelled
                     await jobs.set_cancelled(project_id)
                     return
                 # 真实阶段完成标记 done（桩阶段由 _stage_stub/_stage_embedding 自标）
-                if stage in ("walking", "chunking"):
+                if stage in ("walking", "chunking", "summarizing",
+                             "synthesizing", "extracting"):
                     await jobs.set_progress(project_id, **{stage: "done"})
             await jobs.finish(project_id, stats=self._collect_stats(ctx))
         except asyncio.CancelledError:
@@ -117,6 +130,10 @@ class IngestRunner:
             "files_done": ctx.get("files_done", 0),
             "chunks": ctx.get("chunks", 0),
             "skipped": len(ctx.get("skipped", [])),
+            # P4 扩展：摘要文件数 / LLM 调用实耗 / 概念入图数
+            "summary_files": int(ctx.get("summary_files", 0) or 0),
+            "llm_calls_used": int(ctx.get("llm_calls_used", 0) or 0),
+            "concept_count": int(ctx.get("concept_count", 0) or 0),
         }
 
     # —— S1 walking ——
@@ -306,11 +323,48 @@ class IngestRunner:
                 progress["embedded"] = embedded
                 row.stage_progress = progress
 
-    # —— S4..S7 no-op 桩（P4 接管） ——
+    # —— S4..S6 LLM 分层提炼（P4；阶段内部全兜底永不抛 LLM 异常，DB 异常走外层 set_failed） ——
 
-    async def _stage_stub(self, project_id: str, stage: str) -> None:
-        """仅 set_stage（外层已做）+ stage_progress 标记，零推理调用。"""
-        tag = "skipped_phase4"
+    async def _stage_summarizing(self, project_id: str, ctx: dict) -> None:
+        """S4：文件/模块摘要（summarizer.summarize_stage）+ 进度/账本收口。"""
+        from app.ingest import summarizer
+
+        result = await summarizer.summarize_stage(
+            project_id, ctx,
+            cancel_check=lambda: self._is_cancelled(project_id),
+            ledger=ctx["ledger"], sem=ctx["sem"], progress_cb=None)
+        await jobs.set_progress(project_id, **result, llm_calls_used=ctx["ledger"].used)
+        ctx["llm_calls_used"] = ctx["ledger"].used
+
+    async def _stage_synthesizing(self, project_id: str, ctx: dict) -> None:
+        """S5：全景报告 + material/session/L0 落库（synthesizer.synth_stage）。"""
+        from app.ingest import synthesizer
+
+        result = await synthesizer.synth_stage(
+            project_id, ctx,
+            cancel_check=lambda: self._is_cancelled(project_id),
+            ledger=ctx["ledger"], sem=ctx["sem"], progress_cb=None)
+        await jobs.set_progress(project_id, **result, llm_calls_used=ctx["ledger"].used)
+        ctx["llm_calls_used"] = ctx["ledger"].used
+
+    async def _stage_extracting(self, project_id: str, ctx: dict) -> None:
+        """S6：概念入图（extractor.extract_stage）+ 概念计数收口。"""
+        from app.ingest import extractor
+
+        result = await extractor.extract_stage(
+            project_id, ctx,
+            cancel_check=lambda: self._is_cancelled(project_id),
+            ledger=ctx["ledger"], sem=ctx["sem"], progress_cb=None)
+        await jobs.set_progress(project_id, **result, llm_calls_used=ctx["ledger"].used)
+        ctx["llm_calls_used"] = ctx["ledger"].used
+
+    # —— S7 桩（P5 接管） ——
+
+    async def _stage_stub(self, project_id: str, stage: str, tag: str = "skipped_phase4") -> None:
+        """仅 set_stage（外层已做）+ stage_progress 标记，零推理调用。
+
+        planning 传 tag='skipped_phase5'（P4 欠 P5 的接口承诺）。
+        """
         async with session_scope() as s:
             from app.models.tables import CodeProject
 

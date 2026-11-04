@@ -22,7 +22,15 @@ from app.ingest import jobs, runner as runner_mod
 from app.ingest.jobs import resume_plan
 from app.ingest.runner import IngestRunner, LocalSource, ZipSource
 from app.ingest.walker import FileEntry
-from app.models.tables import CodeProject, KnowledgeChunk, LearningMaterial, ProjectFile
+from app.models.tables import (
+    CodeProject,
+    ConceptEdge,
+    ConceptNode,
+    ExploreRoute,
+    KnowledgeChunk,
+    LearningMaterial,
+    ProjectFile,
+)
 
 EXPECTED_FILE_COUNT = 13  # mini_repo 过滤后 entry 数（见 walker 测试模块 docstring）
 
@@ -79,16 +87,18 @@ async def _run_to_completion(runner: IngestRunner, project_id: str, source):
     return task
 
 
-# —— MH-1 / MH-4：全链路导入，LLM 炸弹计数 0 ——
+# —— MH-1 / MH-4 / MH-5：全链路导入（炸弹后端 = 全兜底链验收） ——
 
-async def test_full_ingest_zero_llm(mem_db, mini_repo_zip_bytes, monkeypatch):
+async def test_full_ingest_all_fallback(mem_db, mini_repo_zip_bytes, monkeypatch, no_audit):
+    """LLM 后端为炸弹时管线仍 done：S4-S6 全走兜底产物且非空（MH-5，原 test_full_ingest_zero_llm
+    在 P4 改造 —— 零 LLM 契约收窄到 walker/chunker/redact/jobs 四文件）。"""
     import app.inference.backend as infb
 
     bomb_calls = {"n": 0}
 
     def _bomb(*args, **kwargs):
         bomb_calls["n"] += 1
-        raise AssertionError("LLM must not be called during ingest (zero-LLM contract)")
+        raise AssertionError("bomb: llm exploded (fallback must swallow)")
 
     monkeypatch.setattr(infb, "default_backend", _bomb)
 
@@ -102,29 +112,55 @@ async def test_full_ingest_zero_llm(mem_db, mini_repo_zip_bytes, monkeypatch):
     chunks = await _chunk_rows(mid)
     assert len(chunks) > 0
 
-    progress = await _progress(pid)
-    assert progress["walking"] == "done"
-    assert progress["chunking"] == "done"
-    # S3..S7 no-op 桩：如实标注 skipped_phase3/4（P2 不做 LLM 阶段，不是静默假装完成）
-    assert progress["embedding"] == "skipped_phase3"
-    for stage in ("summarizing", "synthesizing", "extracting", "planning"):
-        assert progress[stage] == "skipped_phase4"
-
-    # 元数据完整：code/doc 块 + source_path/language/module_path/symbol_name
+    # —— P2 既有断言保留（chunking/redact 契约不倒退）——
     assert {c["chunk_type"] for c in chunks} == {"code", "doc"}
     symbols = {c["symbol_name"] for c in chunks}
     assert {"greet", "run_pipeline", "Engine"} <= symbols
     engine = next(c for c in chunks if c["source_path"] == "src/core/engine.py" and c["symbol_name"] == "run_pipeline")
     assert engine["module_path"] == "src/core" and engine["language"] == "python"
-    # chunk_index 项目内全局递增无空洞
     idx = [c["chunk_index"] for c in chunks]
     assert idx == list(range(len(idx)))
-    # 夹具密钥被 redact 后才入库（MH-5 内容级）
     leaked = [c for c in chunks if c["source_path"] == "src/core/leaked.py"]
     assert leaked and any("[REDACTED]" in c["content"] for c in leaked)
     assert all("sk-fake123456789012345678" not in c["content"] for c in chunks)
 
-    assert bomb_calls["n"] == 0  # 运行时计数炸弹不动（MH-4）
+    progress = await _progress(pid)
+    assert progress["walking"] == "done"
+    assert progress["chunking"] == "done"
+    assert progress["embedding"] == "skipped_phase3"  # 端点未配置：P3 降级语义不变
+    for stage in ("summarizing", "synthesizing", "extracting"):
+        assert progress[stage] == "done", "S4-S6 全兜底仍 done"
+    assert progress["planning"] == "skipped_phase5", "S7 桩改标 skipped_phase5（P5 接管）"
+
+    # 全部 project_file.summary 非空（LLM 与兜底都置位）
+    async with session_scope() as s:
+        frows = (await s.execute(
+            select(ProjectFile).where(ProjectFile.project_id == pid))).scalars().all()
+    assert all((r.summary or "").strip() for r in frows), "摘要永不空"
+    assert all(r.is_summarized for r in frows)
+
+    # material.content 非空且五节报告形状（模板兜底产物可识别）
+    mat = (await s.execute(
+        select(LearningMaterial).where(LearningMaterial.material_id == mid))).scalar_one()
+    assert (mat.content or "").strip()
+    assert "## 模块清单" in mat.content
+    assert "模板兜底" in mat.content, "兜底报告可识别（无假 LLM 痕迹）"
+
+    # 概念 ≥1 入图（fallback_top 兜底）
+    async with session_scope() as s:
+        n_nodes = int((await s.execute(
+            select(func.count()).select_from(ConceptNode)
+            .where(ConceptNode.domain_tag == "project:mini-repo"))).scalar_one())
+    assert n_nodes >= 1
+
+    # 炸弹计数 > 0：LLM 被真实尝试并被兜底吞掉（failed 不置）
+    assert bomb_calls["n"] > 0
+    assert row.error is None
+
+    # stats 扩展收口
+    assert row.stats.get("summary_files", 0) == EXPECTED_FILE_COUNT
+    assert row.stats.get("llm_calls_used", 0) > 0
+    assert row.stats.get("concept_count", 0) >= 1
 
 
 async def test_no_llm_imports():
@@ -369,3 +405,125 @@ def test_resume_plan_pure():
     # 空 resume_state → 全部处理
     todo, skipped = resume_plan(entries, {})
     assert len(todo) == 3 and skipped == 0
+
+
+# —— P4：mock LLM 全链路 / 预算硬帽与确定性采样 / planning 桩 / retry 不重烧 ——
+
+async def test_full_ingest_with_mock_llm(mem_db, mini_repo_zip_bytes, fake_llm, no_audit):
+    """fake_llm 全链路：摘要/报告/概念来自 LLM 路径，domain_graph 边存在，预算不超帽（MH-1/2/3）。"""
+    from app.config import settings
+
+    pid, mid = await jobs.create_project("default", "mini-repo", "zip", "memory")
+    runner = IngestRunner()
+    await _run_to_completion(runner, pid, ZipSource(data=mini_repo_zip_bytes))
+
+    row = await _project_row(pid)
+    assert row.status == "done"
+    progress = await _progress(pid)
+    for stage in ("summarizing", "synthesizing", "extracting"):
+        assert progress[stage] == "done"
+
+    # 摘要来自 LLM 路径（fake 罐头前缀）；13 文件 ≤ 预算 → 全部走 LLM
+    async with session_scope() as s:
+        frows = (await s.execute(
+            select(ProjectFile).where(ProjectFile.project_id == pid)
+            .order_by(ProjectFile.rel_path))).scalars().all()
+    assert all((r.summary or "").startswith("fake 摘要 ") for r in frows), "LLM 批摘要路径生效"
+    assert all(r.is_summarized for r in frows)
+
+    # 模块 rollup 来自 LLM（模块职责标记路由）
+    from app.models.tables import ProjectModule
+    async with session_scope() as s:
+        mrows = (await s.execute(
+            select(ProjectModule).where(ProjectModule.project_id == pid))).scalars().all()
+    assert mrows and all(m.summary == "fake 模块职责一句话" for m in mrows)
+    assert all(m.mechanisms for m in mrows), "LLM 模块聚合 mechanisms 非空"
+
+    # 报告来自 LLM（五节罐头）
+    mat = (await s.execute(
+        select(LearningMaterial).where(LearningMaterial.material_id == mid))).scalar_one()
+    assert mat.content == (await _fake_report()), "五节报告来自 LLM 路径"
+
+    # 概念来自 LLM + domain_graph 边存在
+    async with session_scope() as s:
+        n_nodes = int((await s.execute(
+            select(func.count()).select_from(ConceptNode)
+            .where(ConceptNode.domain_tag == "project:mini-repo"))).scalar_one())
+        n_dg = int((await s.execute(
+            select(func.count()).select_from(ConceptEdge)
+            .where(ConceptEdge.origin == "domain_graph"))).scalar_one())
+    assert n_nodes >= 1 and n_dg >= 1
+
+    # 预算硬帽（progress 与 stats 双口径）
+    assert progress["llm_calls_used"] <= settings.ingest_max_llm_calls
+    assert row.stats.get("llm_calls_used", 0) <= settings.ingest_max_llm_calls
+    assert fake_llm.calls == progress["llm_calls_used"], "记账口径 = complete_text 次数"
+
+
+async def _fake_report() -> str:
+    from tests.conftest import FAKE_REPORT_MD
+    return FAKE_REPORT_MD.strip()
+
+
+async def test_budget_cap_deterministic(mem_db, mini_repo_zip_bytes, fake_llm, no_audit, monkeypatch):
+    """SYN-04：压低预算 → complete_text 实调 ≤ 帽；同 zip 两次导入 LLM 摘要文件集合逐字节一致。"""
+    from app.ingest import llm_gateway as gw
+
+    monkeypatch.setattr(
+        gw.BudgetLedger, "from_settings",
+        classmethod(lambda cls: gw.BudgetLedger(total=6)))
+
+    seen_sets = []
+    calls_per_run = []
+    for i, name in enumerate(("cap-1", "cap-2")):
+        pid, _mid = await jobs.create_project("default", name, "zip", "memory")
+        runner = IngestRunner()
+        calls_before = fake_llm.calls
+        await _run_to_completion(runner, pid, ZipSource(data=mini_repo_zip_bytes))
+        calls_per_run.append(fake_llm.calls - calls_before)
+
+        row = await _project_row(pid)
+        assert row.status == "done"
+        async with session_scope() as s:
+            frows = (await s.execute(
+                select(ProjectFile).where(ProjectFile.project_id == pid))).scalars().all()
+        assert all((r.summary or "").strip() for r in frows), "超限文件兜底非空"
+        llm_files = sorted(r.rel_path for r in frows if (r.summary or "").startswith("fake 摘要 "))
+        seen_sets.append(llm_files)
+
+    assert calls_per_run[0] <= 6 and calls_per_run[1] <= 6, "两次 complete_text 实调均 ≤ 帽"
+    assert seen_sets[0] == seen_sets[1], "确定性采样：LLM 摘要文件集合逐字节相等"
+    assert len(seen_sets[0]) > 0, "预算内确有文件走 LLM 路径"
+
+
+async def test_planning_stage_noop(mem_db, mini_repo_zip_bytes, no_audit):
+    """S7 planning 保持桩：skipped_phase5 + explore_route 零行（P4 欠 P5 接口承诺）。"""
+    pid, _mid = await jobs.create_project("default", "mini-repo", "zip", "memory")
+    runner = IngestRunner()
+    await _run_to_completion(runner, pid, ZipSource(data=mini_repo_zip_bytes))
+
+    progress = await _progress(pid)
+    assert progress["planning"] == "skipped_phase5"
+    async with session_scope() as s:
+        n_routes = int((await s.execute(
+            select(func.count()).select_from(ExploreRoute))).scalar_one())
+    assert n_routes == 0
+
+
+async def test_full_ingest_retry_no_llm_reburn(mem_db, mini_repo_zip_bytes, fake_llm, no_audit):
+    """S4-S6 done 后 retry 不重烧 LLM：is_summarized/content 非空/done 标记三重断点生效。"""
+    pid, _mid = await jobs.create_project("default", "mini-repo", "zip", "memory")
+    runner = IngestRunner()
+    await _run_to_completion(runner, pid, ZipSource(data=mini_repo_zip_bytes))
+    calls_first = fake_llm.calls
+    assert calls_first > 0
+
+    # retry：同 zip 重导（sha1 全命中 + 摘要已置位 + 报告非空 + extracting done）
+    await _run_to_completion(runner, pid, ZipSource(data=mini_repo_zip_bytes))
+    row = await _project_row(pid)
+    assert row.status == "done"
+    assert fake_llm.calls == calls_first, "resume 零 LLM 重烧"
+
+    progress = await _progress(pid)
+    for stage in ("summarizing", "synthesizing", "extracting"):
+        assert progress[stage] == "done"

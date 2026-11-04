@@ -99,7 +99,11 @@ async def call_llm(ledger: BudgetLedger, system: str, user: str, *,
     from app.config import settings
     from app.inference.backend import default_backend  # 惰性 import：monkeypatch 可见
 
-    backend = default_backend()
+    try:
+        backend = default_backend()
+    except Exception as e:  # noqa: BLE001 —— 后端装配失败（含炸弹替身）也走兜底，绝不向上抛
+        log.warning("ingest llm backend init failed: %s: %s", type(e).__name__, e)
+        return None
     if not hasattr(backend, "complete_text"):
         return None
     if not ledger.try_consume(1):
