@@ -404,3 +404,42 @@ export async function startRouteLevel(projectId, levelIndex, questionIndex = 0, 
   }
   return res.json()
 }
+
+// ==== 学习闭环（Phase 6）追加段 ====
+
+// 补救下钻（建议而非闸门）：对未过层根 fork 1 个补救子层（幂等，二次 already_created）。
+// 409（层未启动）/ 422（超深度）detail 透传，同 startRouteLevel 风格。
+export async function remediateRouteLevel(projectId, levelIndex) {
+  const res = await fetch(`${BASE}/learning/projects/${projectId}/route/levels/${levelIndex}/remediate`, {
+    method: 'POST',
+  })
+  if (!res.ok) {
+    let detail = `remediate failed: ${res.status}`
+    try {
+      const body = await res.json()
+      if (body && body.detail) detail = body.detail
+    } catch { /* 非 JSON 错误体，保留状态码文案 */ }
+    throw new Error(detail)
+  }
+  return res.json()
+}
+
+// 按需生成路线记忆卡片（默认只处理 passed 层；幂等，二次 created=0）。
+export async function generateRouteCards(projectId, levelIndex = null) {
+  const res = await fetch(`${BASE}/learning/projects/${projectId}/route/cards`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ level_index: levelIndex }),
+  })
+  if (!res.ok) throw new Error(`generate route cards failed: ${res.status}`)
+  return res.json()
+}
+
+// 概念图路线视图（404 → null，照 getProjectRoute 风格：路线未生成是合法态）。
+export async function getProjectRouteGraph(projectId, level = null) {
+  const qs = level != null ? `?level=${level}` : ''
+  const res = await fetch(`${BASE}/learning/projects/${projectId}/route/graph${qs}`)
+  if (res.status === 404) return null
+  if (!res.ok) throw new Error(`get route graph failed: ${res.status}`)
+  return res.json()
+}

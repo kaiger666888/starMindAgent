@@ -39,6 +39,20 @@ export default function ConceptGraph() {
   const [loadingExt, setLoadingExt] = useState(false)
   const [search, setSearch] = useState('')         // 概念搜索（需求六"检索已有概念"）
   const [selectedForMerge, setSelectedForMerge] = useState([])  // 手动合并多选（需求六）
+  const [routeData, setRouteData] = useState(null) // P6 路线视图（null=普通模式）
+
+  // P6 路线 overlay：ProjectRoutePanel「图」按钮派发 starmind:routeGraphView 进入
+  useEffect(() => {
+    function onRouteView(e) {
+      const { project_id, level_index } = e.detail || {}
+      if (!project_id) return
+      api.getProjectRouteGraph(project_id, level_index ?? null).then((g) => {
+        if (g) setRouteData(g)
+      }).catch((err) => console.error('[ConceptGraph] 路线视图拉取失败:', err))
+    }
+    window.addEventListener('starmind:routeGraphView', onRouteView)
+    return () => window.removeEventListener('starmind:routeGraphView', onRouteView)
+  }, [])
 
   // 概念搜索：命中后高亮+居中（需求六"检索已有概念"）
   function onSearch(q) {
@@ -86,9 +100,13 @@ export default function ConceptGraph() {
     cyRef.current?.nodes().removeClass('merge-candidate')
   }
 
-  // 图数据：session 用 getGraph，global 用 getGlobalGraph
+  // 图数据：session 用 getGraph，global 用 getGlobalGraph；P6 路线视图前置分支
   async function loadGraph() {
     if (!cyRef.current) return
+    if (routeData) {
+      renderRoute(cyRef.current, routeData)
+      return
+    }
     let g
     if (scope === 'global') {
       const uid = localStorage.getItem('starMindAgent.uid') || 'default'
@@ -136,7 +154,7 @@ export default function ConceptGraph() {
     }
   }
 
-  useEffect(() => { loadGraph() }, [activeSid, currentPath.length, view, scope])
+  useEffect(() => { loadGraph() }, [activeSid, currentPath.length, view, scope, routeData])
 
   useEffect(() => {
     if (!containerRef.current) return
@@ -224,6 +242,42 @@ export default function ConceptGraph() {
     cy.layout({ name: 'cose', animate: true }).run()
   }
 
+  // P6 路线视图渲染（overlay 模式）：热色底色保留（R9），路线语义叠加描边——
+  // mastered 实心粗描边（沿用 understood 的 #8B5A3C 视觉家族）、route_touched 虚线描边、
+  // untouched 默认；L4 co_occurrence cross-links 点线红。既有三视图 render 主路径零改动。
+  function renderRoute(cy, g) {
+    cy.elements().remove()
+    const nodes = (g.nodes || []).map((n) => ({
+      data: {
+        id: n.concept_id, label: n.canonical_name,
+        explore_count: n.explore_count || 0,
+        understood: n.understood || false,
+        aliases: [],
+        route_state: n.route_state,
+        level_tags: n.level_tags || [],
+      },
+      style: (
+        n.route_state === 'mastered'
+          ? { 'border-width': 3, 'border-color': '#8B5A3C', 'border-style': 'solid' }
+          : n.route_state === 'route_touched'
+            ? { 'border-width': 2, 'border-color': '#8B5A3C', 'border-style': 'dashed' }
+            : {}
+      ),
+    }))
+    const edges = (g.edges || []).map((e) => ({
+      data: { id: e.edge_id, source: e.source_id, target: e.target_id, origin: e.origin },
+      style: e.origin === 'co_occurrence'
+        ? { 'line-style': 'dotted', 'line-color': '#B4544A', 'target-arrow-color': '#B4544A' }
+        : {},
+    }))
+    cy.add([...nodes, ...edges])
+    cy.layout({ name: 'cose', animate: true }).run()
+  }
+
+  function exitRouteView() {
+    setRouteData(null)   // effect 依赖 routeData → 自动 loadGraph() 回常规视图
+  }
+
   const currentViewObj = VIEWS.find((v) => v.key === view)
 
   return (
@@ -266,6 +320,12 @@ export default function ConceptGraph() {
           <span style={styles.legendItem}><i style={{ ...styles.dot, background: TIER_FILL.red_1 }} />回访</span>
           <span style={styles.legendItem}><i style={{ ...styles.dot, background: TIER_FILL.red_3 }} />反复</span>
           <span style={styles.legendItem}><i style={{ ...styles.dot, background: '#e5e7eb', opacity: 0.5 }} />已理解</span>
+          {routeData && (
+            <>
+              <span style={styles.legendItem}><i style={{ ...styles.dot, background: 'transparent', border: '2px solid #8B5A3C' }} />路线已掌握</span>
+              <span style={styles.legendItem}><i style={{ ...styles.dot, background: 'transparent', border: '2px dashed #8B5A3C' }} />路线触及</span>
+            </>
+          )}
         </div>
       </div>
       <div style={styles.viewDesc}>
@@ -279,6 +339,26 @@ export default function ConceptGraph() {
             <button style={styles.mergeBtn} onClick={onMerge}>合并</button>
           )}
           <button style={styles.clearBtn} onClick={clearMergeSelection}>取消</button>
+        </div>
+      )}
+      {routeData && (
+        <div style={styles.routeBar}>
+          <span style={styles.routeBarLabel}>
+            路线视图{routeData.level_index ? ` · L${routeData.level_index}` : ' · 全路线'}
+          </span>
+          <span style={styles.routeSegments} title="层级进度（checkpoint）">
+            {(routeData.levels || []).map((l) => (
+              <i key={l.level_index}
+                 title={`L${l.level_index} ${l.status}（${l.checkpoint_score}/3）`}
+                 style={{ ...styles.routeSeg,
+                          background: l.status === 'passed' ? TIER_FILL.red_4
+                            : l.status === 'active' ? TIER_FILL.red_2 : '#E5E7EB' }} />
+            ))}
+          </span>
+          {routeData.filtered && (
+            <span style={styles.routeFiltered}>{routeData.total_before_cap} 节点已截断至 30</span>
+          )}
+          <button style={styles.routeExitBtn} onClick={exitRouteView}>退出路线视图</button>
         </div>
       )}
       <div ref={containerRef} style={styles.canvas} />
@@ -335,4 +415,19 @@ const styles = {
   },
   mergeBtn: { padding: '3px 10px', fontSize: 12, background: 'var(--danger)', color: '#fff', border: 'none', borderRadius: 'var(--r-sm)', cursor: 'pointer' },
   clearBtn: { padding: '3px 10px', fontSize: 12, background: 'transparent', color: 'var(--danger)', border: '1px solid var(--danger)', borderRadius: 'var(--r-sm)', cursor: 'pointer' },
+  // P6 路线视图 overlay（R9：热色保留，路线语义叠加）
+  routeBar: {
+    display: 'flex', alignItems: 'center', gap: 10, padding: '5px 12px',
+    borderBottom: '1px solid var(--rule-soft)', background: 'var(--paper-soft)',
+    fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-soft)',
+  },
+  routeBarLabel: { color: 'var(--ink)', letterSpacing: '0.04em' },
+  routeSegments: { display: 'inline-flex', gap: 3 },
+  routeSeg: { width: 26, height: 6, borderRadius: 3, display: 'inline-block' },
+  routeFiltered: { color: 'var(--ink-faint)', fontSize: 10 },
+  routeExitBtn: {
+    marginLeft: 'auto', padding: '2px 10px', fontSize: 10.5, cursor: 'pointer',
+    background: 'transparent', color: 'var(--ink-soft)',
+    border: '1px solid var(--rule)', borderRadius: 'var(--r-sm)', fontFamily: 'var(--sans)',
+  },
 }

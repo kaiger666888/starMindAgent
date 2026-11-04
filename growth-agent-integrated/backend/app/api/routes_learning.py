@@ -341,3 +341,20 @@ async def list_route_cards(project_id: str):
     from app.learning.route_cards import list_route_cards as _list
 
     return await _list(project_id)
+
+
+@router.get("/projects/{project_id}/route/graph")
+async def get_project_route_graph(project_id: str, level: Optional[int] = Query(None)):
+    """概念图路线视图（CLO-02 / R9）：节点三态 + ≤30 护栏 + L4 cross-links。
+
+    404 = 路线未生成；422 = level 越界（service ValueError 换算）。
+    """
+    from app.learning.route_graph import get_route_graph
+
+    try:
+        out = await get_route_graph(project_id, level)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    if out is None:
+        raise HTTPException(status_code=404, detail="route not ready")
+    return out
