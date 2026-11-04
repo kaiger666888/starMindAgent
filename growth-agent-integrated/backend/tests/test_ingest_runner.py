@@ -27,6 +27,7 @@ from app.models.tables import (
     ConceptEdge,
     ConceptNode,
     ExploreRoute,
+    ExploreRouteLevel,
     KnowledgeChunk,
     LearningMaterial,
     ProjectFile,
@@ -130,7 +131,8 @@ async def test_full_ingest_all_fallback(mem_db, mini_repo_zip_bytes, monkeypatch
     assert progress["embedding"] == "skipped_phase3"  # 端点未配置：P3 降级语义不变
     for stage in ("summarizing", "synthesizing", "extracting"):
         assert progress[stage] == "done", "S4-S6 全兜底仍 done"
-    assert progress["planning"] == "skipped_phase5", "S7 桩改标 skipped_phase5（P5 接管）"
+    # S7 planning P5 接管（原 skipped_phase5 桩契约退役）：炸弹后端 → 模板兜底
+    assert progress["planning"].startswith("done("), "S7 planning 失败降级不炸导入"
 
     # 全部 project_file.summary 非空（LLM 与兜底都置位）
     async with session_scope() as s:
@@ -457,7 +459,9 @@ async def test_full_ingest_with_mock_llm(mem_db, mini_repo_zip_bytes, fake_llm, 
     # 预算硬帽（progress 与 stats 双口径）
     assert progress["llm_calls_used"] <= settings.ingest_max_llm_calls
     assert row.stats.get("llm_calls_used", 0) <= settings.ingest_max_llm_calls
-    assert fake_llm.calls == progress["llm_calls_used"], "记账口径 = complete_text 次数"
+    # 记账口径 = complete_text 次数（S4-S6 入账本；S7 planning 的 1 次调用按 P5 计划
+    # 设计为独立 complete_text，不入 ingest 账本 —— 故 fake 总调用 = 账本 + 1）
+    assert fake_llm.calls - 1 == progress["llm_calls_used"], "记账口径 = complete_text 次数（+planning 1 次）"
 
 
 async def _fake_report() -> str:
@@ -491,23 +495,32 @@ async def test_budget_cap_deterministic(mem_db, mini_repo_zip_bytes, fake_llm, n
         llm_files = sorted(r.rel_path for r in frows if (r.summary or "").startswith("fake 摘要 "))
         seen_sets.append(llm_files)
 
-    assert calls_per_run[0] <= 6 and calls_per_run[1] <= 6, "两次 complete_text 实调均 ≤ 帽"
+    # 每项目 +1：S7 planning 的独立 complete_text（P5 计划明文，不入 ingest 账本）
+    assert calls_per_run[0] <= 7 and calls_per_run[1] <= 7, "两次 complete_text 实调均 ≤ 帽（+planning 1 次）"
     assert seen_sets[0] == seen_sets[1], "确定性采样：LLM 摘要文件集合逐字节相等"
     assert len(seen_sets[0]) > 0, "预算内确有文件走 LLM 路径"
 
 
-async def test_planning_stage_noop(mem_db, mini_repo_zip_bytes, no_audit):
-    """S7 planning 保持桩：skipped_phase5 + explore_route 零行（P4 欠 P5 接口承诺）。"""
+async def test_planning_stage_real(mem_db, mini_repo_zip_bytes, no_audit):
+    """S7 planning 由 P5 接管（P4 欠 P5 的接口承诺已兑现）：done(...) + 路线 4 行。
+
+    原 P4 契约「planning 桩 skipped_phase5 + explore_route 零行」随 P5 落地退役
+    （P5 Task 3 合并协议：dispatch 加 planning 分支，stub 仅作未知阶段兜底）。
+    无 fake_llm → S4-S6 全兜底链 → S7 LLM 不可达 → 模板兜底 planner='template'。
+    """
     pid, _mid = await jobs.create_project("default", "mini-repo", "zip", "memory")
     runner = IngestRunner()
     await _run_to_completion(runner, pid, ZipSource(data=mini_repo_zip_bytes))
 
     progress = await _progress(pid)
-    assert progress["planning"] == "skipped_phase5"
+    assert progress["planning"].startswith("done(")
     async with session_scope() as s:
         n_routes = int((await s.execute(
             select(func.count()).select_from(ExploreRoute))).scalar_one())
-    assert n_routes == 0
+        n_levels = int((await s.execute(
+            select(func.count()).select_from(ExploreRouteLevel))).scalar_one())
+    assert n_routes == 1
+    assert n_levels == 4
 
 
 async def test_full_ingest_retry_no_llm_reburn(mem_db, mini_repo_zip_bytes, fake_llm, no_audit):

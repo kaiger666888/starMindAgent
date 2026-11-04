@@ -10,7 +10,7 @@
 - CPU 密集段（遍历/切分/候选生成）一律 asyncio.to_thread（PITFALLS R2）。
 - 零 LLM 契约（P4 收窄）：walker/chunker/redact/jobs 四文件不触推理模块；
   S4-S6 经 llm_gateway（全包唯一 app.inference 引用方）走预算内 LLM，全兜底永不置 failed；
-  S7 planning 仍为桩（skipped_phase5，P5 接管）。
+  S7 planning 由 P5 接管（route_planner.plan_route，失败降级不炸导入）。
 """
 from __future__ import annotations
 
@@ -100,6 +100,8 @@ class IngestRunner:
                     await self._stage_synthesizing(project_id, ctx)
                 elif stage == "extracting":
                     await self._stage_extracting(project_id, ctx)
+                elif stage == "planning":
+                    await self._stage_planning(project_id)
                 else:
                     await self._stage_stub(project_id, stage, tag="skipped_phase5")
                 if self._is_cancelled(project_id):
@@ -358,13 +360,34 @@ class IngestRunner:
         await jobs.set_progress(project_id, **result, llm_calls_used=ctx["ledger"].used)
         ctx["llm_calls_used"] = ctx["ledger"].used
 
-    # —— S7 桩（P5 接管） ——
+    # —— S7 planning（P5 接管 P4 的 skipped_phase5 桩位） ——
+
+    async def _stage_planning(self, project_id: str) -> None:
+        """S7：探索路线规划（route_planner.plan_route，四层 R1–R5）。
+
+        - 惰性导入：runner 模块级不 import route_planner（无路线功能时 runner 可独立导入）；
+        - planner=='cancelled' → 直接 return（外层循环的阶段后取消检查会落 cancelled）；
+        - 异常不 re-raise（MH-4：最后一阶段失败不炸导入；progress 落 `failed:` 可观测，
+          route GET 404 → 用户可 retry 重入 planning）。
+        """
+        try:
+            from app.ingest.route_planner import plan_route  # 惰性导入
+
+            planner = await plan_route(
+                project_id, cancel_check=lambda: self._is_cancelled(project_id))
+        except Exception as e:  # noqa: BLE001 —— plan 失败可观测且不传染（MH-4）
+            log.warning("planning stage degraded (route not generated): %s: %s",
+                        type(e).__name__, e)
+            await jobs.set_progress(project_id, planning=f"failed: {type(e).__name__}: {e}")
+            return
+        if planner == "cancelled":
+            return
+        await jobs.set_progress(project_id, planning=f"done({planner})")
+
+    # —— 兜底桩（新阶段未接线时的占位） ——
 
     async def _stage_stub(self, project_id: str, stage: str, tag: str = "skipped_phase4") -> None:
-        """仅 set_stage（外层已做）+ stage_progress 标记，零推理调用。
-
-        planning 传 tag='skipped_phase5'（P4 欠 P5 的接口承诺）。
-        """
+        """仅 set_stage（外层已做）+ stage_progress 标记，零推理调用。"""
         async with session_scope() as s:
             from app.models.tables import CodeProject
 
