@@ -25,6 +25,8 @@ export default function ReviewView() {
   const [queue, setQueue] = useState([])
   const [progress, setProgress] = useState(null)
   const [cards, setCards] = useState([])          // 卡片库（含归档）
+  const [sessions, setSessions] = useState([])    // 问答档案列表（复习范围选项）
+  const [scope, setScope] = useState('')          // '' = 全部卡片；否则按档案筛
   const [current, setCurrent] = useState(null)    // 正在复习的卡
   const [revealed, setRevealed] = useState(false) // 是否已翻面
   const [graded, setGraded] = useState(null)      // 刚评分的结果 {grade, just_archived}
@@ -36,10 +38,11 @@ export default function ReviewView() {
   const loadAll = useCallback(async () => {
     setError(null)
     try {
+      const sid = scope || null
       const [p, q, all] = await Promise.all([
-        api.reviewProgress(uid),
-        api.dueCards(uid),
-        api.allCards(uid),
+        api.reviewProgress(uid, sid),
+        api.dueCards(uid, 50, sid),
+        api.allCards(uid, 200, sid),
       ])
       setProgress(p)
       setQueue(q)
@@ -52,9 +55,30 @@ export default function ReviewView() {
     } finally {
       setLoading(false)
     }
-  }, [uid])
+  }, [uid, scope])
 
   useEffect(() => { loadAll() }, [loadAll])
+
+  // 问答档案列表只拉一次（选项源；换范围只重拉卡片数据）
+  useEffect(() => {
+    api.listSessions(uid, 200).then(setSessions).catch(() => {})
+  }, [uid])
+
+  // 切换复习范围：清掉翻面/评分残留，loadAll 随 scope 变化自动重拉
+  function onScopeChange(sid) {
+    setScope(sid)
+    setCurrent(null)
+    setRevealed(false)
+    setGraded(null)
+    setProgress(null)
+    setLoading(true) // 加载期间亮占位，避免闪现"没有到期卡片"空态
+  }
+
+  // 档案 id → 标题（卡片库"全部"视图里标卡片归属）
+  const sessionTitleOf = useCallback((sid) => {
+    const sess = sessions.find((x) => x.session_id === sid)
+    return sess ? (sess.last_question || '未命名档案').slice(0, 24) : null
+  }, [sessions])
 
   // —— 盲 check 动作 ——
   async function onGrade(grade) {
@@ -100,7 +124,10 @@ export default function ReviewView() {
 
       {error && <div style={s.error}>{error}</div>}
 
-      {/* —— 进度区 —— */}
+      {/* —— 复习范围：按问答档案筛选 / 全部卡片 —— */}
+      <ScopeFilter sessions={sessions} scope={scope} onChange={onScopeChange} />
+
+      {/* —— 进度区（随复习范围联动）—— */}
       <ProgressStrip progress={progress} loading={loading} />
 
       {/* —— Tab：今日复习 / 卡片库 —— */}
@@ -129,12 +156,41 @@ export default function ReviewView() {
           busy={busy}
           onGrade={onGrade}
           onNext={nextCard}
+          scopeTitle={scope ? sessionTitleOf(scope) : null}
         />
       ) : (
-        <LibraryPanel cards={cards} onDelete={async (id) => {
-          await api.deleteCard(id)
-          loadAll()
-        }} />
+        <LibraryPanel
+          cards={cards}
+          showArchive={scope === ''}
+          sessionTitleOf={sessionTitleOf}
+          onDelete={async (id) => {
+            await api.deleteCard(id)
+            loadAll()
+          }}
+        />
+      )}
+    </div>
+  )
+}
+
+// —— 复习范围：全部卡片 / 单个问答档案 ——
+// 切档只改 scope，数据随 loadAll 的 scope 依赖自动重拉；进度区与两个 tab 同步联动。
+function ScopeFilter({ sessions, scope, onChange }) {
+  return (
+    <div style={s.scopeRow}>
+      <span style={s.scopeLabel}>复习范围</span>
+      <select style={s.scopeSelect} value={scope} onChange={(e) => onChange(e.target.value)}>
+        <option value="">全部卡片</option>
+        {sessions.map((sess) => (
+          <option key={sess.session_id} value={sess.session_id}>
+            {(sess.last_question || '未命名档案').slice(0, 32)}
+          </option>
+        ))}
+      </select>
+      {scope && sessions.length > 0 && (
+        <button style={s.scopeClear} onClick={() => onChange('')}>
+          清除筛选
+        </button>
       )}
     </div>
   )
@@ -166,13 +222,18 @@ function ProgressStrip({ progress, loading }) {
 }
 
 // —— 复习面板：盲 check 主交互 ——
-function ReviewPanel({ loading, current, pendingCount, revealed, graded, busy, onGrade, onNext }) {
+function ReviewPanel({ loading, current, pendingCount, revealed, graded, busy, onGrade, onNext, scopeTitle }) {
   if (loading) return <div style={s.empty}>正在取出今天的卡片…</div>
   if (!current) {
     return (
       <div style={s.empty}>
-        <div style={s.emptyTitle}>今天没有到期的卡片</div>
+        <div style={s.emptyTitle}>
+          {scopeTitle ? `「${scopeTitle}」今天没有到期的卡片` : '今天没有到期的卡片'}
+        </div>
         <div style={s.emptyDesc}>
+          {scopeTitle
+            ? <>换个档案，或切回「全部卡片」继续复习。<br /></>
+            : null}
           在探索页提问、下钻概念、或选中正文「存为卡片」，<br />
           第二天它们会出现在这里等你 check。
         </div>
@@ -261,40 +322,45 @@ function StreakTicks({ streak }) {
 }
 
 // —— 卡片库：全部卡片（含归档）——
-function LibraryPanel({ cards, onDelete }) {
+// showArchive（"全部卡片"视图）时每张卡标注所属问答档案
+function LibraryPanel({ cards, showArchive, sessionTitleOf, onDelete }) {
   const [confirmId, setConfirmId] = useState(null)
   if (!cards.length) {
     return <div style={s.empty}>还没有卡片。在探索页选中正文「存为卡片」，或勾选学习层让后台自动总结。</div>
   }
   return (
     <div style={s.libList}>
-      {cards.map((c) => (
-        <div key={c.card_id} style={s.libCard}>
-          <div style={s.libHead}>
-            <span style={s.libConcept}>{c.concept_name || '自由卡片'}</span>
-            {c.status === 'archived' ? (
-              <span style={s.libArchived}>已归档</span>
-            ) : (
-              <StreakTicks streak={c.streak} />
-            )}
+      {cards.map((c) => {
+        const archiveTitle = showArchive && c.session_id ? sessionTitleOf(c.session_id) : null
+        return (
+          <div key={c.card_id} style={s.libCard}>
+            <div style={s.libHead}>
+              <span style={s.libConcept}>{c.concept_name || '自由卡片'}</span>
+              {c.status === 'archived' ? (
+                <span style={s.libArchived}>已归档</span>
+              ) : (
+                <StreakTicks streak={c.streak} />
+              )}
+            </div>
+            {archiveTitle && <div style={s.libArchive}>档案 · {archiveTitle}</div>}
+            <div style={s.libQ}>{c.question}</div>
+            <div style={s.libA}>{c.answer}</div>
+            <div style={s.libMeta}>
+              {c.review_count > 0 && <span>复习 {c.review_count} 次</span>}
+              {c.last_grade && <span>上次：{c.last_grade === 'understood' ? '理解' : c.last_grade === 'forgot' ? '忘记' : '明天再试'}</span>}
+              <span>建卡 {c.created_at?.slice(0, 10)}</span>
+              {confirmId === c.card_id ? (
+                <>
+                  <button style={s.libDelConfirm} onClick={() => { onDelete(c.card_id); setConfirmId(null) }}>确认删除</button>
+                  <button style={s.libDelCancel} onClick={() => setConfirmId(null)}>取消</button>
+                </>
+              ) : (
+                <button style={s.libDel} onClick={() => setConfirmId(c.card_id)}>删除</button>
+              )}
+            </div>
           </div>
-          <div style={s.libQ}>{c.question}</div>
-          <div style={s.libA}>{c.answer}</div>
-          <div style={s.libMeta}>
-            {c.review_count > 0 && <span>复习 {c.review_count} 次</span>}
-            {c.last_grade && <span>上次：{c.last_grade === 'understood' ? '理解' : c.last_grade === 'forgot' ? '忘记' : '明天再试'}</span>}
-            <span>建卡 {c.created_at?.slice(0, 10)}</span>
-            {confirmId === c.card_id ? (
-              <>
-                <button style={s.libDelConfirm} onClick={() => { onDelete(c.card_id); setConfirmId(null) }}>确认删除</button>
-                <button style={s.libDelCancel} onClick={() => setConfirmId(null)}>取消</button>
-              </>
-            ) : (
-              <button style={s.libDel} onClick={() => setConfirmId(c.card_id)}>删除</button>
-            )}
-          </div>
-        </div>
-      ))}
+        )
+      })}
     </div>
   )
 }
@@ -324,6 +390,21 @@ const s = {
     borderLeft: '1px solid var(--rule)', paddingLeft: 20, paddingBottom: 4,
   },
   progressEmpty: { fontSize: 13, color: 'var(--ink-faint)', padding: '12px 0 20px' },
+
+  // 复习范围筛选：档案切换（冷调，与档案页暖米色区隔）
+  scopeRow: {
+    display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16, flexWrap: 'wrap',
+  },
+  scopeLabel: { fontSize: 12, color: 'var(--ink-soft)' },
+  scopeSelect: {
+    maxWidth: 420, padding: '6px 10px', fontSize: 13, fontFamily: 'var(--sans)',
+    color: 'var(--ink)', background: 'var(--paper)',
+    border: '1px solid var(--rule)', borderRadius: 'var(--r-sm)', cursor: 'pointer',
+  },
+  scopeClear: {
+    border: 'none', background: 'transparent', color: 'var(--ink-faint)',
+    cursor: 'pointer', fontSize: 12, textDecoration: 'underline',
+  },
 
   // Tab
   tabRow: { display: 'flex', gap: 2, marginBottom: 24, borderBottom: '1px solid var(--rule)' },
@@ -405,6 +486,7 @@ const s = {
   libHead: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 },
   libConcept: { fontSize: 11, fontFamily: 'var(--mono)', color: 'var(--ink-faint)' },
   libArchived: { fontSize: 11, color: 'var(--done)' },
+  libArchive: { fontSize: 11, color: 'var(--ink-faint)', marginBottom: 6 },
   libQ: { fontFamily: 'var(--serif)', fontSize: 15, color: 'var(--ink)', marginBottom: 6 },
   libA: { fontSize: 13, lineHeight: 1.8, color: 'var(--ink-soft)' },
   libMeta: {

@@ -276,23 +276,30 @@ export async function getMaterial(materialId) {
 }
 
 // —— 记忆卡片复习（盲 check）——
+// 复习范围过滤：sessionId 给定 → 只取该问答档案的卡；null = 全部卡片
+function scopeQuery(sessionId, baseQuery = '') {
+  if (!sessionId) return baseQuery
+  const sep = baseQuery ? '&' : '?'
+  return `${baseQuery}${sep}session_id=${encodeURIComponent(sessionId)}`
+}
+
 // 今日到期复习队列（active 且 due_at<=now，按 due_at 升序）
-export async function dueCards(userId, limit = 50) {
-  const res = await fetch(`${BASE}/memory/cards/users/${userId}/due?limit=${limit}`)
+export async function dueCards(userId, limit = 50, sessionId = null) {
+  const res = await fetch(`${BASE}/memory/cards/users/${userId}/due${scopeQuery(sessionId, `?limit=${limit}`)}`)
   if (!res.ok) throw new Error(`due cards failed: ${res.status}`)
   return res.json()
 }
 
 // 复习进度统计（进度区数据源）
-export async function reviewProgress(userId) {
-  const res = await fetch(`${BASE}/memory/cards/users/${userId}/progress`)
+export async function reviewProgress(userId, sessionId = null) {
+  const res = await fetch(`${BASE}/memory/cards/users/${userId}/progress${scopeQuery(sessionId)}`)
   if (!res.ok) throw new Error(`review progress failed: ${res.status}`)
   return res.json()
 }
 
 // 全部卡片（含归档，卡片库区数据源）
-export async function allCards(userId, limit = 200) {
-  const res = await fetch(`${BASE}/memory/cards/users/${userId}/all?limit=${limit}`)
+export async function allCards(userId, limit = 200, sessionId = null) {
+  const res = await fetch(`${BASE}/memory/cards/users/${userId}/all${scopeQuery(sessionId, `?limit=${limit}`)}`)
   if (!res.ok) throw new Error(`all cards failed: ${res.status}`)
   return res.json()
 }
