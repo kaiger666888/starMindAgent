@@ -299,5 +299,187 @@ async def grade_card(card_id: str, grade: str, user_id: str = DEFAULT_USER) -> s
     return json.dumps(out, ensure_ascii=False)
 
 
+# ---------------------------------------------------------------------------
+# 工程导入 + 探索路线（Phase 6，P6 只追加段：既有 tool 与 _request/_consume_sse 逐字不动）
+# ---------------------------------------------------------------------------
+async def _request_multipart(path: str, file_path: str,
+                             params: dict | None = None) -> dict:
+    """multipart 文件上传（zip 工程导入用），错误语义照 _request。"""
+    async with _http() as c:
+        try:
+            with open(file_path, "rb") as fh:
+                r = await c.post(path,
+                                 files={"file": (os.path.basename(file_path), fh.read())},
+                                 params=params or {}, timeout=120.0)
+        except httpx.HTTPError as e:
+            raise BackendError(f"sMA 后端不可达（{SMA_BACKEND}）: {e!r}") from e
+    if r.status_code >= 400:
+        raise BackendError(f"后端 POST {path} -> {r.status_code}: {r.text[:300]}")
+    return r.json() if r.content else {}
+
+
+async def _poll_import_done(project_id: str, *, interval: float = 2.0,
+                            cap_seconds: float = 600.0) -> dict:
+    """轮询项目状态至终态（done/failed/cancelled），总帽 600s（ROADMAP「导入并按路线引导探索」）。
+
+    超时返回最后状态 + error=import timeout；终态返回最后一次 200 body。
+    """
+    import asyncio
+
+    waited = 0.0
+    last: dict = {}
+    while True:
+        try:
+            last = await _request("GET", f"/learning/projects/{project_id}/status",
+                                  timeout=30.0)
+        except BackendError as e:
+            # 轮询途中后端瞬时不可达：记入 error 继续等（终态前断了就报错退出）
+            last = {"project_id": project_id, "status": "unknown", "error": repr(e)}
+            break
+        if last.get("status") in ("done", "failed", "cancelled"):
+            return last
+        if waited + interval > cap_seconds:
+            return {**last, "error": "import timeout"}
+        await asyncio.sleep(interval)
+        waited += interval
+
+
+@mcp.tool()
+async def import_project(path: str, user_id: str = DEFAULT_USER,
+                         name: str | None = None) -> str:
+    """导入一个代码工程到 sMA 并等待七阶段完成（规划结束后路线可用）。
+
+    path 是本地目录 → JSON 本地导入；path 是 .zip 文件 → multipart 上传；
+    二者都不是 → 报错文案。导入提交后每 2s 轮询状态至终态（最长 600s），
+    完成后附路线摘要（未生成 → route=null）。
+
+    Args:
+        path: 本地目录绝对路径或 .zip 文件路径
+        user_id: 学习者标识，默认 "default"
+        name: 可选，工程显示名（缺省取目录名/zip 名）
+    """
+    if os.path.isdir(path):
+        body: dict = {"user_id": user_id, "path": path}
+        if name:
+            body["name"] = name
+        out = await _request("POST", "/learning/import-project-local",
+                             json_body=body, timeout=120.0)
+    elif path.endswith(".zip") and os.path.isfile(path):
+        out = await _request_multipart("/learning/import-project", path,
+                                       {"user_id": user_id})
+    else:
+        return json.dumps({"error": "path must be a directory or .zip file"},
+                          ensure_ascii=False)
+    pid = out.get("project_id")
+    if not pid:
+        return json.dumps({"error": "import submit failed", "detail": out},
+                          ensure_ascii=False)
+    status = await _poll_import_done(str(pid))
+    result: dict = {
+        "project_id": str(pid),
+        "status": status.get("status"),
+        "error": status.get("error"),
+        "concept_count": (status.get("stats") or {}).get("concept_count"),
+    }
+    if status.get("status") == "done":
+        try:
+            route = await _request("GET", f"/learning/projects/{pid}/route")
+            prog = route.get("progress") or {}
+            result["route"] = {
+                "planner": route.get("planner"),
+                "levels_passed": prog.get("levels_passed"),
+                "levels_total": prog.get("levels_total"),
+            }
+        except BackendError:
+            result["route"] = None    # 404 路线未生成（planning 未跑完/未启用）——合法态
+    else:
+        result["route"] = None
+    return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool()
+async def get_project_status(project_id: str) -> str:
+    """查工程导入进度（七阶段各阶段状态与统计，终态 done/failed/cancelled）。
+
+    Args:
+        project_id: import_project 返回的工程 id
+    """
+    out = await _request("GET", f"/learning/projects/{project_id}/status", timeout=30.0)
+    return json.dumps(out, ensure_ascii=False)
+
+
+@mcp.tool()
+async def get_project_route(project_id: str) -> str:
+    """查工程的探索路线（4 层引导问题与 checkpoint 通过状态），供按层引导学习。
+
+    路线未生成（导入完成但 planning 未跑完/未启用）返回 error + hint。
+
+    Args:
+        project_id: 工程 id
+    """
+    try:
+        route = await _request("GET", f"/learning/projects/{project_id}/route")
+    except BackendError:
+        return json.dumps({
+            "error": "route not ready",
+            "hint": "导入完成且 planning 阶段结束后路线可用",
+        }, ensure_ascii=False)
+    levels = [
+        {
+            "level_index": lv.get("level_index"),
+            "title": lv.get("title"),
+            "status": lv.get("status"),
+            "checkpoint": lv.get("checkpoint"),
+            "suggest_remediation": lv.get("suggest_remediation"),
+            "fading": lv.get("fading"),
+            "questions_started": sum(1 for q in lv.get("questions") or [] if q.get("qa_id")),
+            "questions_checked": sum(1 for q in lv.get("questions") or [] if q.get("checked")),
+        }
+        for lv in route.get("levels") or []
+    ]
+    return json.dumps({
+        "route_id": route.get("route_id"),
+        "planner": route.get("planner"),
+        "progress": route.get("progress"),
+        "levels": levels,
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+async def start_route_level(project_id: str, level_index: int, question_index: int = 0,
+                            question_text: str | None = None) -> str:
+    """开层提问：对工程路线的指定层启动一道引导问题，收口 SSE 流成完整回答。
+
+    照 ask tool 模式：POST start 拿 qa_id → 消费 /qa/{qa_id}/stream →
+    返回首层回答 + 概念名。409（前置未满足）/422（超探索深度）透出 detail。
+
+    Args:
+        project_id: 工程 id
+        level_index: 层号 1..4
+        question_index: 层内问题序号（缺省 0 = 主线题）
+        question_text: 可选，L4 自拟问题文本
+    """
+    body: dict = {"question_index": question_index,
+                  "question_text": question_text or None}
+    try:
+        started = await _request(
+            "POST", f"/learning/projects/{project_id}/route/levels/{level_index}/start",
+            json_body=body, timeout=120.0)
+    except BackendError as e:
+        return json.dumps({"error": str(e)}, ensure_ascii=False)
+    qa_id = started.get("qa_id")
+    out = await _consume_sse(f"/qa/{qa_id}/stream")
+    result = {
+        "qa_id": qa_id,
+        "level_index": level_index,
+        "question": started.get("question") or question_text,
+        "answer": out["answer"],
+        "concept_names": _concept_names(out["concepts"]),
+    }
+    if out["error"]:
+        result["error"] = out["error"]
+    return json.dumps(result, ensure_ascii=False)
+
+
 if __name__ == "__main__":
     mcp.run()
