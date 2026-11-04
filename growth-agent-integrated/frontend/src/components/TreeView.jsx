@@ -27,6 +27,10 @@ export default function TreeView() {
   const [question, setQuestion] = useState('')
   const [importing, setImporting] = useState(false)
   const fileInputRef = useRef(null)
+  // 工程导入（Phase 2）：{ id, name } —— 非空时渲染内联进度面板
+  const [projectImport, setProjectImport] = useState(null)
+  const [projectImporting, setProjectImporting] = useState(false)
+  const zipInputRef = useRef(null)
 
   React.useEffect(() => {
     const handler = (e) => setQuestion(e.detail)
@@ -101,6 +105,23 @@ export default function TreeView() {
     }
   }
 
+  // 导入工程 zip：202 拿 project_id → 内联进度面板轮询（Phase 2 零 LLM 摄取）
+  async function onImportProjectZip(e) {
+    const file = e.target.files?.[0]
+    if (!file) return
+    setProjectImporting(true)
+    try {
+      const uid = localStorage.getItem('starMindAgent.uid') || 'default'
+      const res = await api.importProjectZip(uid, file)
+      setProjectImport({ id: res.project_id, name: file.name })
+    } catch (err) {
+      alert(`工程导入失败: ${err.message}`)
+    } finally {
+      setProjectImporting(false)
+      if (zipInputRef.current) zipInputRef.current.value = ''
+    }
+  }
+
   return (
     <aside style={styles.wrap}>
       <div style={styles.inputRow}>
@@ -121,13 +142,36 @@ export default function TreeView() {
           style={{ display: 'none' }}
           onChange={onImportFile}
         />
-        <button
-          style={styles.importBtn}
-          onClick={() => fileInputRef.current?.click()}
-          disabled={!!inflight || importing}
-        >
-          {importing ? '导入中…' : '导入学习文件'}
-        </button>
+        <input
+          ref={zipInputRef}
+          type="file"
+          accept=".zip"
+          style={{ display: 'none' }}
+          onChange={onImportProjectZip}
+        />
+        <div style={styles.importBtnRow}>
+          <button
+            style={styles.importBtn}
+            onClick={() => fileInputRef.current?.click()}
+            disabled={!!inflight || importing}
+          >
+            {importing ? '导入中…' : '导入学习文件'}
+          </button>
+          <button
+            style={styles.importBtn}
+            onClick={() => zipInputRef.current?.click()}
+            disabled={projectImporting}
+          >
+            {projectImporting ? '上传中…' : '导入工程(zip)'}
+          </button>
+        </div>
+        {projectImport && (
+          <ProjectImportPanel
+            projectId={projectImport.id}
+            name={projectImport.name}
+            onDismiss={() => setProjectImport(null)}
+          />
+        )}
       </div>
 
       {!tree && (
@@ -157,6 +201,136 @@ export default function TreeView() {
 
       <ConceptSummary />
     </aside>
+  )
+}
+
+// —— 工程导入进度面板（Phase 2 内联组件）——
+// 阶段中文名映射：P2 真实阶段（walking/chunking）+ P3/P4 桩阶段（如实标注「即将可用」）
+const PROJECT_STAGE_LABELS = {
+  walking: '遍历文件',
+  chunking: '代码分块',
+  embedding: '向量',
+  summarizing: '摘要',
+  synthesizing: '报告',
+  extracting: '概念',
+  planning: '路线',
+}
+const PROJECT_P4_STAGES = new Set(['summarizing', 'synthesizing', 'extracting', 'planning'])
+const PROJECT_TERMINAL = new Set(['done', 'failed', 'cancelled'])
+
+function ProjectImportPanel({ projectId, name, onDismiss }) {
+  const [status, setStatus] = useState(null)
+  const [pollKey, setPollKey] = useState(0)  // 重试后 +1 重启轮询
+  const [busy, setBusy] = useState(false)
+  const st = status?.status || null
+  const terminal = PROJECT_TERMINAL.has(st)
+  const stage = status?.stage_progress?.stage || null
+  const stageLabel = stage ? PROJECT_STAGE_LABELS[stage] || stage : null
+  const fd = status?.stage_progress?.files_done ?? 0
+  const ft = status?.stage_progress?.files_total ?? 0
+  const pct = ft > 0 ? Math.min(1, fd / ft) : 0
+
+  // 轮询 1.5s；卸载与终态双清理（ARCHITECTURE 前端节：防轮询风暴/关页残留 interval）
+  React.useEffect(() => {
+    if (!projectId || terminal) return
+    let alive = true
+    let timer = null
+    async function poll() {
+      if (!alive) return
+      try {
+        const s = await api.getProjectStatus(projectId)
+        if (!alive) return
+        setStatus(s)
+      } catch (err) {
+        if (!alive) return
+        setStatus({ status: 'failed', error: `状态查询失败: ${err.message}` })
+        return
+      }
+      timer = setTimeout(poll, 1500)
+    }
+    poll()
+    return () => { alive = false; if (timer) clearTimeout(timer) }
+  }, [projectId, pollKey, terminal])
+
+  async function onCancel() {
+    setBusy(true)
+    try {
+      await api.cancelProject(projectId)
+      const s = await api.getProjectStatus(projectId)
+      setStatus(s)
+    } catch (err) {
+      console.error('[ProjectImportPanel] 取消失败:', err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function onRetry() {
+    setBusy(true)
+    try {
+      await api.retryProject(projectId)
+      setStatus(null)
+      setPollKey((k) => k + 1)
+    } catch (err) {
+      alert(`重试失败: ${err.message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const stats = status?.stats || {}
+  return (
+    <div style={styles.projPanel}>
+      <div style={styles.projPanelHead}>
+        <span style={styles.projPanelName} title={name}>{name || '工程导入'}</span>
+        {stageLabel && !terminal && (
+          <span style={styles.projStageTag}>
+            {stageLabel}
+            {PROJECT_P4_STAGES.has(stage) ? ' · 即将可用' : ''}
+          </span>
+        )}
+        {!terminal && (
+          <button style={{ ...styles.projBtn, ...styles.projBtnDanger }} onClick={onCancel} disabled={busy}>
+            取消
+          </button>
+        )}
+        {terminal && (
+          <button style={styles.projBtn} onClick={onDismiss}>关闭</button>
+        )}
+      </div>
+
+      {!terminal && (
+        <div>
+          <div style={styles.layerProgRow}>
+            <span style={styles.layerProgLabel}>
+              {fd}/{ft || '?'} 文件
+            </span>
+            <span style={styles.layerProgBar}>
+              <span style={{ ...styles.layerProgFill, width: `${pct * 100}%` }} />
+            </span>
+          </div>
+          {st === 'pending' && <div style={styles.projPanelMsg}>排队中…</div>}
+        </div>
+      )}
+
+      {st === 'done' && (
+        <div style={styles.projPanelMsg}>
+          完成：{stats.files_done ?? fd} 文件 → {stats.chunks ?? 0} 分块 · 跳过 {stats.skipped ?? 0} 个
+        </div>
+      )}
+      {st === 'failed' && (
+        <div style={styles.projPanelMsg}>
+          <div style={{ color: 'var(--danger)' }}>失败：{status?.error || '未知原因'}</div>
+          <button style={styles.projBtn} onClick={onRetry} disabled={busy}>重试</button>
+        </div>
+      )}
+      {st === 'cancelled' && (
+        <div style={styles.projPanelMsg}>
+          已取消（已处理文件保留，重试可续传）
+          <button style={styles.projBtn} onClick={onRetry} disabled={busy} >重新导入</button>
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -337,6 +511,32 @@ const styles = {
   wrap: { width: 280, borderRight: '1px solid var(--rule)', padding: '14px 12px', overflowY: 'auto', background: 'var(--paper-soft)', flexShrink: 0 },
   inputRow: { display: 'flex', gap: 6, marginBottom: 10 },
   importRow: { marginBottom: 18 },
+  importBtnRow: { display: 'flex', gap: 6 },
+  // 工程导入面板：与层进度条同视觉语言（mono 小字 + 细条）
+  projPanel: {
+    marginTop: 8, padding: '8px 10px', border: '1px solid var(--rule)',
+    borderRadius: 'var(--r-sm)', background: 'var(--paper)',
+    fontFamily: 'var(--sans)', fontSize: 11, color: 'var(--ink-soft)',
+  },
+  projPanelHead: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 },
+  projPanelName: {
+    fontFamily: 'var(--mono)', fontSize: 9.5, color: 'var(--ink)',
+    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1,
+  },
+  projPanelMsg: { lineHeight: 1.5, marginTop: 4 },
+  projStageTag: {
+    fontFamily: 'var(--mono)', fontSize: 8.5, color: 'var(--active)',
+    border: '1px solid var(--rule)', borderRadius: 'var(--r-sm)',
+    padding: '1px 5px', letterSpacing: '0.02em', flexShrink: 0,
+  },
+  projBtn: {
+    padding: '2px 8px', background: 'transparent', color: 'var(--settled)',
+    border: '1px solid var(--rule)', borderRadius: 'var(--r-sm)',
+    cursor: 'pointer', fontFamily: 'var(--sans)', fontSize: 10, flexShrink: 0,
+  },
+  projBtnDanger: {
+    color: 'var(--danger)', borderColor: 'var(--danger)',
+  },
   importBtn: {
     width: '100%', padding: '7px 12px', background: 'var(--paper)',
     color: 'var(--settled)', border: '1px dashed var(--settled)',

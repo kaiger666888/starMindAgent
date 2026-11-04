@@ -330,3 +330,48 @@ export async function deleteCard(cardId) {
   if (!res.ok) throw new Error(`delete card failed: ${res.status}`)
   return res.json()
 }
+
+// —— 工程导入（Phase 2：zip/本地目录 → 零 LLM 摄取；进度可查/可取消/失败可重试）——
+export async function importProjectZip(userId, file) {
+  const fd = new FormData()
+  fd.append('file', file)
+  const res = await fetch(`${BASE}/learning/import-project?user_id=${encodeURIComponent(userId)}`, {
+    method: 'POST', body: fd,
+  })
+  if (!res.ok) throw new Error(`import project failed: ${res.status}`)
+  return res.json()
+}
+
+export async function importProjectLocal(userId, path, name) {
+  const res = await fetch(`${BASE}/learning/import-project-local`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user_id: userId, path, name }),
+  })
+  if (!res.ok) throw new Error(`import local project failed: ${res.status}`)
+  return res.json()
+}
+
+export async function getProjectStatus(projectId) {
+  const res = await fetch(`${BASE}/learning/projects/${projectId}/status`)
+  if (!res.ok) throw new Error(`project status failed: ${res.status}`)  // 404 等；202/200 均带状态体
+  return res.json()
+}
+
+export async function cancelProject(projectId) {
+  const res = await fetch(`${BASE}/learning/projects/${projectId}/cancel`, { method: 'POST' })
+  if (!res.ok) throw new Error(`cancel project failed: ${res.status}`)
+  return res.json()
+}
+
+export async function retryProject(projectId) {
+  const res = await fetch(`${BASE}/learning/projects/${projectId}/retry`, { method: 'POST' })
+  if (!res.ok) throw new Error(`retry project failed: ${res.status}`)
+  return res.json()
+}
+
+export async function listProjects(userId) {
+  const res = await fetch(`${BASE}/learning/projects?user_id=${encodeURIComponent(userId)}`)
+  if (!res.ok) throw new Error(`list projects failed: ${res.status}`)
+  return res.json()
+}
