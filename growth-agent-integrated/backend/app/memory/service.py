@@ -5,9 +5,10 @@
 - 画像：user_profile（003 表，LLM 周期总结）
 
 聚合逻辑：
-1. 查用户全部 QAStep（question+answer+概念+depth）
+1. 查用户全部 QAStep（question+answer+概念+depth），概念 id 出库前解析成概念名
 2. 拼成 prompt 喂给 OpenAICompatibleBackend 非流式调用
 3. glm-5.2 输出 JSONB 画像：mastered/weak/interests/recommendation/summary
+   （mastered/weak/interests 逐条回查概念表，查不到的概念名丢弃）
 4. upsert user_profile
 """
 from __future__ import annotations
@@ -26,7 +27,9 @@ log = logging.getLogger(__name__)
 
 # 画像总结 prompt（约束模型输出 JSON）
 _SYSTEM = (
-    "你是学习分析助手。基于用户的历史问答，总结学习画像，"
+    "你是学习分析助手。基于用户的历史问答，总结学习画像。"
+    "这份画像是学习记忆的总结，不是权威证据；"
+    "引用的概念必须来自输入中出现的概念名。"
     "只输出一个 JSON 对象，键为：mastered(已掌握概念名数组), "
     "weak(薄弱/待加强概念名数组), interests(感兴趣方向数组), "
     "recommendation(下一步学习建议，一句话), summary(整体学习画像，2-3句)。"
@@ -157,7 +160,12 @@ async def delete_session(session_id: str) -> str | None:
 
 
 async def _collect_user_qa(user_id: str, limit: int = 80) -> list[dict]:
-    """拉用户最近的 QA（question+answer+概念+depth），喂给 LLM。"""
+    """拉用户最近的 QA（question+answer+概念+depth），喂给 LLM。
+
+    extracted_concept_ids 存的是裸 UUID，模型看不懂只会回显或编造：
+    出库前按批去重，一次 IN 查询解析成 canonical_name；已删除/合并
+    的 id（查不到节点）直接跳过。
+    """
     async with session_scope() as s:
         rows = (
             await s.execute(
@@ -171,11 +179,23 @@ async def _collect_user_qa(user_id: str, limit: int = 80) -> list[dict]:
                 .limit(limit)
             )
         ).all()
+        # 概念 id -> 概念名（一次 IN 查询，避免逐行 N+1）
+        ids = {str(c) for r in rows for c in (r.extracted_concept_ids or [])}
+        name_map: dict[str, str] = {}
+        if ids:
+            crows = (
+                await s.execute(
+                    select(ConceptNode.concept_id, ConceptNode.canonical_name)
+                    .where(ConceptNode.concept_id.in_(ids))
+                )
+            ).all()
+            name_map = {str(r.concept_id): r.canonical_name for r in crows}
     # 反转成时间正序，便于模型理解
     rows = list(reversed(rows))
     out = []
     for r in rows:
-        concepts = r.extracted_concept_ids or []
+        names = [name_map[str(c)] for c in (r.extracted_concept_ids or [])
+                 if str(c) in name_map]
         ans = (r.answer or "").strip()
         if len(ans) > 400:
             ans = ans[:400] + "…"
@@ -183,7 +203,7 @@ async def _collect_user_qa(user_id: str, limit: int = 80) -> list[dict]:
             "question": r.question,
             "answer": ans,
             "depth": r.depth,
-            "concepts": concepts,
+            "concepts": names,
         })
     return out
 
@@ -268,7 +288,8 @@ async def _llm_summarize(qa_rows: list[dict]) -> tuple[dict, str]:
     if isinstance(backend, OpenAICompatibleBackend):
         try:
             raw = await _chat_text(backend, prompt)
-            return _parse_profile_json(raw), model_name
+            name_index = await _concept_name_index()
+            return _validate_profile(_parse_profile_json(raw), name_index), model_name
         except Exception as e:
             log.warning("LLM profile summarize failed: %s, fallback", e)
             return _fallback_profile(qa_rows, reason=str(e)), model_name
@@ -310,6 +331,60 @@ def _parse_profile_json(raw: str) -> dict:
         return json.loads(m.group(0))
     except json.JSONDecodeError:
         return {"summary": m.group(0)[:500], "mastered": [], "weak": [], "interests": [], "recommendation": ""}
+
+
+async def _concept_name_index() -> dict[str, str]:
+    """概念名 -> canonical_name 索引（canonical 精确匹配 + 别名精确匹配）。
+
+    供画像输出逐条回查：prompt 注入的都是 canonical_name，但模型仍可能
+    以别名或变体作答，别名命中时归一回 canonical_name。一次拉全
+    concept_node 的名字与别名（个人学习库量级小，且该路径本身被 LLM
+    延迟支配，全扫成本可忽略），两种方言行为一致，无 JSONB 操作符依赖。
+    """
+    async with session_scope() as s:
+        rows = (
+            await s.execute(select(ConceptNode.canonical_name, ConceptNode.aliases))
+        ).all()
+    idx: dict[str, str] = {}
+    for r in rows:
+        idx[r.canonical_name] = r.canonical_name
+        for a in (r.aliases or []):
+            # 同名别名不覆盖先到的 canonical（与归一化首节点优先的历史行为一致）
+            idx.setdefault(str(a), r.canonical_name)
+    return idx
+
+
+def _validate_profile(profile: dict, name_index: dict[str, str]) -> dict:
+    """LLM 画像逐条回查：mastered/weak/interests 只保留真实概念。
+
+    每项按概念名精确回查（含别名，命中统一为 canonical_name）；查不到
+    的条目丢弃并记日志，不整包重试、不抛错。recommendation/summary 是
+    自由文本不动；缺失的键补空值，保持五键 schema 形状。
+    """
+    out = dict(profile)
+    for key in ("mastered", "weak", "interests"):
+        items = out.get(key)
+        kept: list[str] = []
+        if items is None:
+            out[key] = kept
+            continue
+        if not isinstance(items, list):
+            log.warning("profile 字段 %s 形状异常(%s)，整列置空", key, type(items).__name__)
+            out[key] = kept
+            continue
+        for it in items:
+            if not isinstance(it, str) or not it.strip():
+                log.warning("profile 字段 %s 丢弃非法条目: %r", key, it)
+                continue
+            canonical = name_index.get(it.strip())
+            if canonical is None:
+                log.warning("profile 字段 %s 丢弃未知概念: %r", key, it)
+                continue
+            kept.append(canonical)
+        out[key] = kept
+    out.setdefault("recommendation", "")
+    out.setdefault("summary", "")
+    return out
 
 
 def _fallback_profile(qa_rows: list[dict], reason: str = "") -> dict:
