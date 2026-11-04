@@ -9,7 +9,8 @@
   DELETE /memory/cards/{card_id}                      删卡
 
 评分语义（grade 端点）：
-- understood：streak+1；streak 达 3 → 归档（status=archived），due 不再排
+- understood：streak+1；due 按评分前 streak 走扩展间隔 D1→D2→D4；streak 达 3
+  → 归档（status=archived），due 不再排
 - forgot：streak 清零，明天再到期
 - retry（"明天再试"）：不重置 review_count 语义，streak 清零，明天再到期
 """
@@ -29,6 +30,11 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/memory", tags=["memory-cards"])
 
 _STREAK_TO_ARCHIVE = 3
+
+# understood 评分的扩展间隔（天）：按评分前 streak 取档 D1→D2→D4（LEARNING-SCIENCE R7）。
+# 归档阈值 3 当场归档，第 3 档（streak≥2 → +4）与归档同刻发生、平时不可达；
+# 归档阈值若调整，第 3 档自动生效。
+_UNDERSTOOD_INTERVALS_DAYS = [1, 2, 4]
 
 
 _NO_CONCEPT_SENTINEL = "00000000-0000-0000-0000-000000000000"
@@ -171,11 +177,11 @@ class GradeRequest(BaseModel):
 @router.post("/cards/{card_id}/grade")
 async def grade_card(card_id: str, req: GradeRequest):
     """盲 check 评分：
-    - understood：streak+1，达到 3 归档；due=明天
+    - understood：streak+1，达到 3 归档；due 按评分前 streak 走 D1→D2→D4
     - forgot / retry：streak 归零，due=明天
     """
     from sqlalchemy import select
-    tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+    now = datetime.now(timezone.utc)
     async with session_scope() as s:
         card = (
             await s.execute(
@@ -189,13 +195,17 @@ async def grade_card(card_id: str, req: GradeRequest):
         was_streak = card.streak
         card.review_count += 1
         card.last_grade = req.grade
-        card.last_reviewed_at = datetime.now(timezone.utc)
-        card.due_at = tomorrow
+        card.last_reviewed_at = now
         if req.grade == "understood":
+            # 扩展间隔按评分前 streak 取档（0→+1 / 1→+2 / ≥2→+4）；
+            # 阈值 3 当场归档，故 +4 档与归档同刻、平时不可达，映射保持完整
+            card.due_at = now + timedelta(days=_UNDERSTOOD_INTERVALS_DAYS[min(was_streak, 2)])
             card.streak += 1
             if card.streak >= _STREAK_TO_ARCHIVE:
                 card.status = "archived"
         else:
+            # forgot / retry：streak 清零，明天再到期
+            card.due_at = now + timedelta(days=1)
             card.streak = 0
         out = _card_out(card)
         out["just_archived"] = (was_streak + 1 >= _STREAK_TO_ARCHIVE) if req.grade == "understood" else False

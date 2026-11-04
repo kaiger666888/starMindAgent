@@ -13,8 +13,10 @@
   先回忆再看答案印证。
 - answer：卡片背面。要点式答案（3-6 条），供印证。
 
-复习状态机（routes_memory.py grade 端点消费）：
+复习状态机（routes_cards.py grade 端点消费）：
 - streak：连续"理解"天数；understood 时 +1，≥3 归档（status=archived）
+- understood 的 due：按评分前 streak 走扩展间隔 D1→D2→D4（平时 +4 档
+  与归档同刻不可达，阈值若调整自动生效）
 - forgot / retry：streak 清零，due_at = 次日
 """
 from __future__ import annotations
