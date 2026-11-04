@@ -259,7 +259,7 @@ async def list_sessions(user_id: str = DEFAULT_USER) -> str:
 
 
 @mcp.tool()
-async def review_cards(user_id: str = DEFAULT_USER) -> str:
+async def review_cards(user_id: str = DEFAULT_USER, session_id: str | None = None) -> str:
     """查记忆卡片复习概况：今日到期队列 + 学习进度（streak/归档数）。
 
     返回 progress（total/active/due_now/archived/streak_dist）和 due 队列
@@ -267,9 +267,14 @@ async def review_cards(user_id: str = DEFAULT_USER) -> str:
 
     Args:
         user_id: 学习者标识
+        session_id: 可选，问答档案（QA 会话）id —— 给定则只统计/只排该档案的卡；
+            不给 = 全部卡片
     """
-    progress = await _request("GET", f"/memory/cards/users/{user_id}/progress", timeout=30.0)
-    due = await _request("GET", f"/memory/cards/users/{user_id}/due", timeout=30.0)
+    params = {"session_id": session_id} if session_id else None
+    progress = await _request("GET", f"/memory/cards/users/{user_id}/progress",
+                              params=params, timeout=30.0)
+    due = await _request("GET", f"/memory/cards/users/{user_id}/due",
+                         params=params, timeout=30.0)
     # due 里答案先不给（盲 check 语义），只留问题
     if isinstance(due, list):
         for c in due:
