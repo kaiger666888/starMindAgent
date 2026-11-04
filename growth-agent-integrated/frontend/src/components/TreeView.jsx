@@ -5,6 +5,7 @@ import {
   clearInflight, guardAction, setActiveSession, resetStack, findNode, setRoot, removeLayer,
 } from '../store/qaStore'
 import ConceptSummary from './ConceptSummary'
+import ProjectRoutePanel from './ProjectRoutePanel'
 
 const MAX_DEPTH = 6
 
@@ -36,6 +37,27 @@ export default function TreeView() {
     const handler = (e) => setQuestion(e.detail)
     window.addEventListener('starmind:prefillQuestion', handler)
     return () => window.removeEventListener('starmind:prefillQuestion', handler)
+  }, [])
+
+  // 探索路线（Phase 5）：点路线面板问题 → start=drilldown fork 子层 → 树内生长（SSE）。
+  // 与 ConceptGraph 的 startFromConcept 事件同构（ARCHITECTURE 前端呈现节）：
+  // 父层在当前树 → popToLayer 后 pushLayer 挂到父层之下；未命中（刷新/别的树在栈上）
+  // → setActiveSession + resetStack 后作独立根层（回答内容经 SSE 到位）。
+  React.useEffect(() => {
+    const handler = (e) => {
+      const { qa_id, session_id, parent_qa_id, question } = e.detail || {}
+      if (!qa_id || !question) return
+      if (parent_qa_id && findNode(parent_qa_id)) {
+        popToLayer(parent_qa_id)
+      } else {
+        setActiveSession(session_id)
+        resetStack()
+      }
+      pushLayer({ qa_id, question, answer: '', status: 'generating', concepts: [], layer_summary: '', loading: true })
+      subscribe(qa_id)
+    }
+    window.addEventListener('starmind:routeLevelStart', handler)
+    return () => window.removeEventListener('starmind:routeLevelStart', handler)
   }, [])
 
   async function startNewTree() {
@@ -171,6 +193,10 @@ export default function TreeView() {
             name={projectImport.name}
             onDismiss={() => setProjectImport(null)}
           />
+        )}
+        {/* 探索路线面板（Phase 5）：面板自行处理 route 未就绪态（404 → 「路线规划中…」） */}
+        {projectImport && (
+          <ProjectRoutePanel projectId={projectImport.id} name={projectImport.name} />
         )}
       </div>
 

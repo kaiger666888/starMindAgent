@@ -375,3 +375,32 @@ export async function listProjects(userId) {
   if (!res.ok) throw new Error(`list projects failed: ${res.status}`)
   return res.json()
 }
+
+// —— 探索路线（Phase 5：导入完成后自动生成的 R1–R5 四层引导路线）——
+// 404 → return null：路线未生成是合法进行中状态（面板显示「路线规划中…」），
+// 与既有「抛错」风格有意不同 —— 面板挂载时查一次 + start 后刷新，不做轮询（防 404 噪声）。
+export async function getProjectRoute(projectId) {
+  const res = await fetch(`${BASE}/learning/projects/${projectId}/route`)
+  if (res.status === 404) return null
+  if (!res.ok) throw new Error(`get route failed: ${res.status}`)
+  return res.json()
+}
+
+// start=drilldown：点层级卡问题 → 对父锚（L0 报告根 / 上一层根）fork 子层。
+// 409/422 的 detail 透传给调用方 alert（前置未满足 / 超探索深度）。
+export async function startRouteLevel(projectId, levelIndex, questionIndex = 0, questionText) {
+  const res = await fetch(`${BASE}/learning/projects/${projectId}/route/levels/${levelIndex}/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ question_index: questionIndex, question_text: questionText || null }),
+  })
+  if (!res.ok) {
+    let detail = `start route level failed: ${res.status}`
+    try {
+      const body = await res.json()
+      if (body && body.detail) detail = body.detail
+    } catch { /* 非 JSON 错误体，保留状态码文案 */ }
+    throw new Error(detail)
+  }
+  return res.json()
+}
