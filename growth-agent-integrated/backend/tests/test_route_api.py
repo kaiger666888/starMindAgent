@@ -158,11 +158,13 @@ async def test_get_route_contract(mem_db, fake_seam):
     assert ei.value.status_code == 404
     assert ei.value.detail == "route not ready"
 
-    # 已规划：L1 pending / L2 active（已启动未 checked）/ L3 passed（root checked）/
-    # L4 passed（概念半数 understood）
+    # 已规划：L1 pending / L2 active（已启动未 checked）/ L3 passed（2 槽勾）/
+    # L4 passed（2 槽勾 —— P6 checkpoint 语义，概念 understood 不再参与判分）
     qa_a = await _add_qa_step(session_id, "L2 主线", checked=False, material_id=material_id)
     qa_b = await _add_qa_step(session_id, "L3 主线", checked=True, material_id=material_id)
-    qa_c = await _add_qa_step(session_id, "L4 主线", checked=False, material_id=material_id)
+    qa_b2 = await _add_qa_step(session_id, "L3 支线1", checked=True, material_id=material_id)
+    qa_c = await _add_qa_step(session_id, "L4 主线", checked=True, material_id=material_id)
+    qa_d = await _add_qa_step(session_id, "L4 支线1", checked=True, material_id=material_id)
     c1, c2 = str(uuid.uuid4()), str(uuid.uuid4())
     async with appdb_session() as s:
         s.add(ConceptNode(concept_id=c1, canonical_name="概念一", understood=True))
@@ -181,12 +183,12 @@ async def test_get_route_contract(mem_db, fake_seam):
          "payload": _level_payload([_q(0, "L3 主线", "how", "primary"),
                                     _q(1, "L3 支线1", "why", "fork"),
                                     _q(2, "L3 支线2", "what-if", "fork")],
-                                   started_qa={"0": qa_b})},
+                                   started_qa={"0": qa_b, "1": qa_b2})},
         {"level_index": 4, "concepts": [c1, c2], "concept_names": ["概念一", "概念二"],
          "payload": _level_payload([_q(0, "L4 主线", "learner", "primary"),
                                     _q(1, "L4 支线1", "tradeoff", "fork"),
                                     _q(2, "L4 支线2", "what-if", "fork")],
-                                   started_qa={"0": qa_c})},
+                                   started_qa={"0": qa_c, "1": qa_d})},
     ])
 
     result = await routes_learning.get_route(pid)
@@ -203,28 +205,29 @@ async def test_get_route_contract(mem_db, fake_seam):
     assert l3_q0["qa_id"] == qa_b and l3_q0["checked"] is True
     l1_q0 = levels[0]["questions"][0]
     assert l1_q0["qa_id"] is None and l1_q0["checked"] is False
-    # 顶层进度：12 题、3 已启动、1 已核对、2 层已通过
+    # 顶层进度：12 题、5 已启动、4 已核对、2 层已通过（P6 增 checkpoints_passed）
     assert result["progress"] == {
-        "levels_passed": 2, "levels_total": 4,
-        "questions_started": 3, "questions_checked": 1, "questions_total": 12,
+        "levels_passed": 2, "levels_total": 4, "checkpoints_passed": 2,
+        "questions_started": 5, "questions_checked": 4, "questions_total": 12,
     }
     # root_qa_id / started_at 透出
     assert levels[2]["root_qa_id"] == qa_b
 
 
 def test_derive_level_status():
-    """纯函数三态 + 概念半数路径（ORCH-3：P6 换规则只改这一个函数）。"""
+    """纯函数三态（P6 checkpoint 规则：3题≥2对，P5 临时规则断言同步——先例：P5 对 P4 桩断言同步）。"""
     f = route_service.derive_level_status
-    assert f(None, {}, [], {}, {}) == "pending"
-    assert f(None, {"0": "qa"}, [], {}, {}) == "active"
-    assert f("qa1", {"0": "qa1"}, [], {"qa1": True}, {}) == "passed"
-    assert f("qa1", {"0": "qa1"}, [], {"qa1": False}, {}) == "active"
-    # 概念半数：2 概念 1 understood → passed；3 概念 1 understood → active
-    assert f(None, {"0": "qa"}, ["c1", "c2"], {}, {"c1": True, "c2": False}) == "passed"
-    assert f(None, {"0": "qa"}, ["c1", "c2", "c3"], {},
-             {"c1": True, "c2": False, "c3": False}) == "active"
-    # root checked 优先于概念
-    assert f("qa1", {"0": "qa1"}, ["c1"], {"qa1": True}, {"c1": False}) == "passed"
+    assert f({}, {}) == "pending"
+    assert f({"0": "qa"}, {}) == "active"
+    assert f({"0": "qa1", "1": "qa2"}, {"qa1": True, "qa2": True}) == "passed"
+    assert f({"0": "qa1", "1": "qa2"}, {"qa1": True}) == "active"
+    # 主线未勾 + 支线 2 勾 → passed（checked 单信号，与槽位顺序无关）
+    assert f({"0": "qa1", "1": "qa2", "2": "qa3"},
+             {"qa2": True, "qa3": True}) == "passed"
+    # threshold/slots 显式参数仍可调（纯函数契约）
+    assert f({"0": "qa1"}, {"qa1": True}, threshold=1) == "passed"
+    assert f({"0": "qa1", "1": "qa2", "2": "qa3"},
+             {"qa1": True, "qa2": True}, slots=2) == "passed"
 
 
 # ---------------------------------------------------------------------------

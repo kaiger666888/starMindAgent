@@ -300,3 +300,20 @@ async def start_route(project_id: str, level_index: int, req: RouteLevelStartReq
                                        req.question_index, req.question_text)
     except DepthLimitReached as e:
         raise HTTPException(status_code=422, detail=str(e))
+
+
+# ==== 学习闭环（Phase 6）只追加段 ====（P6 文件所有权契约：不动上方 P2/P5 段）====
+
+@router.post("/projects/{project_id}/route/levels/{level_index}/remediate")
+async def remediate_route_level(project_id: str, level_index: int):
+    """补救下钻（RTE-04 建议而非闸门，从不锁死路线）：对层根 fork 1 个补救子层。
+
+    幂等（payload.remediation 已存在 → already_created=true 原样返回）；
+    409（层未启动）与 422（超探索深度）换算同 start 端点。
+    """
+    from app.learning.route_service import remediate_level
+
+    try:
+        return await remediate_level(project_id, level_index)
+    except DepthLimitReached as e:
+        raise HTTPException(status_code=422, detail=str(e))
