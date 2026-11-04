@@ -231,7 +231,7 @@ export default function TreeView() {
 }
 
 // —— 工程导入进度面板（Phase 2 内联组件）——
-// 阶段中文名映射：P2 真实阶段（walking/chunking）+ P3/P4 桩阶段（如实标注「即将可用」）
+// 阶段中文名映射：P2–P5 全阶段已真实接线（七阶段全部真实）
 const PROJECT_STAGE_LABELS = {
   walking: '遍历文件',
   chunking: '代码分块',
@@ -241,7 +241,6 @@ const PROJECT_STAGE_LABELS = {
   extracting: '概念',
   planning: '路线',
 }
-const PROJECT_P4_STAGES = new Set(['summarizing', 'synthesizing', 'extracting', 'planning'])
 const PROJECT_TERMINAL = new Set(['done', 'failed', 'cancelled'])
 
 function ProjectImportPanel({ projectId, name, onDismiss }) {
@@ -312,7 +311,7 @@ function ProjectImportPanel({ projectId, name, onDismiss }) {
         {stageLabel && !terminal && (
           <span style={styles.projStageTag}>
             {stageLabel}
-            {PROJECT_P4_STAGES.has(stage) ? ' · 即将可用' : ''}
+            
           </span>
         )}
         {!terminal && (

@@ -356,7 +356,6 @@ def _llm_user_prompt(report_md: str, modules: list[dict], files: list[dict],
 
     lines: list[str] = ["\n# 模块清单（module_path | 文件数 | 职责摘要 | 机制名）"]
 
-    lines.append("\n# 模块清单（module_path | 文件数 | 职责摘要 | 机制名）")
     for m in (modules or [])[:20]:
         mech = "、".join(_mechanism_names(m.get("mechanisms"))[:5])
         lines.append(f"- {m.get('module_path')} | {m.get('file_count', 0)} | "
