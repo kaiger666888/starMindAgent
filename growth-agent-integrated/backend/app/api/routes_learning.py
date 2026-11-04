@@ -263,3 +263,40 @@ async def retry_project(project_id: str):
     return JSONResponse(
         status_code=202, content={"project_id": str(row.project_id), "status": "pending"}
     )
+
+
+# ==== 探索路线（Phase 5）只追加段 ====（P5 文件所有权契约：不动上方 import/upload/
+# materials 与 P2 project 段，main.py 零改动 —— router 已注册）====
+
+from app.qastep import DepthLimitReached  # noqa: E402 —— start 端点 422 换算用
+
+
+class RouteLevelStartRequest(BaseModel):
+    question_index: int = 0
+    question_text: Optional[str] = None
+
+
+@router.get("/projects/{project_id}/route")
+async def get_route(project_id: str):
+    """路线 GET 契约：未规划 404（前端「路线规划中…」合法态）；已规划 200 全量。"""
+    from app.learning.route_service import get_project_route
+
+    result = await get_project_route(project_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="route not ready")
+    return result
+
+
+@router.post("/projects/{project_id}/route/levels/{level_index}/start")
+async def start_route(project_id: str, level_index: int, req: RouteLevelStartRequest):
+    """start=drilldown：对父锚 fork 子层，qa_id 写入 payload.started_qa。
+
+    409（前置未满足/报告根缺失）与 422（超探索深度）由 service/DepthLimitReached 换算。
+    """
+    from app.learning.route_service import start_route_level
+
+    try:
+        return await start_route_level(project_id, level_index,
+                                       req.question_index, req.question_text)
+    except DepthLimitReached as e:
+        raise HTTPException(status_code=422, detail=str(e))
