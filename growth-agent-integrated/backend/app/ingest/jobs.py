@@ -186,8 +186,9 @@ async def sweep_orphans() -> int:
         )).scalars().all()
         n = 0
         for row in rows:
+            last_stage = row.status  # 先取原状态再覆盖（否则 error 里恒为 failed）
             row.status = "failed"
-            row.error = f"interrupted by restart (orphan sweep), last stage={row.status}"
+            row.error = f"interrupted by restart (orphan sweep), last stage={last_stage}"
             n += 1
         return n
 
