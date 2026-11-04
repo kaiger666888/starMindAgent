@@ -8,6 +8,9 @@
   GET    /memory/cards/{card_id}                      卡片详情
   DELETE /memory/cards/{card_id}                      删卡
 
+三个读端点（due/progress/all）支持可选 session_id 查询参数：按问答档案
+（QA 会话）筛选卡片；缺省不过滤 = 全部卡片。复习页据此做"复习范围"切换。
+
 评分语义（grade 端点）：
 - understood：streak+1；due 按评分前 streak 走扩展间隔 D1→D2→D4；streak 达 3
   → 归档（status=archived），due 不再排
@@ -40,6 +43,11 @@ _UNDERSTOOD_INTERVALS_DAYS = [1, 2, 4]
 _NO_CONCEPT_SENTINEL = "00000000-0000-0000-0000-000000000000"
 
 
+def _aware(dt: datetime) -> datetime:
+    """naive datetime 视为 UTC（sqlite 不保 tzinfo；PG 原生 aware 原样返回）。"""
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 def _card_out(c: MemoryCard) -> dict:
     # 无概念卡的 concept_id 出库还原为 null（库里存零值哨兵是为了吃唯一索引去重）
     cid = str(c.concept_id) if c.concept_id else None
@@ -50,6 +58,7 @@ def _card_out(c: MemoryCard) -> dict:
         "user_id": c.user_id,
         "concept_id": cid,
         "qa_id": str(c.qa_id) if c.qa_id else None,
+        "session_id": str(c.session_id) if c.session_id else None,
         "concept_name": c.concept_name,
         "question": c.question,
         "answer": c.answer,
@@ -66,40 +75,49 @@ def _card_out(c: MemoryCard) -> dict:
 
 
 @router.get("/cards/users/{user_id}/due")
-async def due_cards(user_id: str, limit: int = Query(50, ge=1, le=200)):
-    """今日到期复习队列：active 且 due_at <= now，按 due_at 升序（最该复习的在前）。"""
+async def due_cards(
+    user_id: str,
+    limit: int = Query(50, ge=1, le=200),
+    session_id: str | None = None,
+):
+    """今日到期复习队列：active 且 due_at <= now，按 due_at 升序（最该复习的在前）。
+
+    session_id 给定 → 只排该问答档案的卡（复习范围切换）。普通默认值 None
+    而非 Query(None)：测试直呼端点函数时 Query 对象不会被误当过滤值。
+    """
     from sqlalchemy import select
     now = datetime.now(timezone.utc)
     async with session_scope() as s:
+        q = (
+            select(MemoryCard)
+            .where(MemoryCard.user_id == user_id)
+            .where(MemoryCard.status == "active")
+            .where(MemoryCard.due_at <= now)
+        )
+        if session_id:
+            q = q.where(MemoryCard.session_id == session_id)
         rows = (
-            await s.execute(
-                select(MemoryCard)
-                .where(MemoryCard.user_id == user_id)
-                .where(MemoryCard.status == "active")
-                .where(MemoryCard.due_at <= now)
-                .order_by(MemoryCard.due_at.asc())
-                .limit(limit)
-            )
+            await s.execute(q.order_by(MemoryCard.due_at.asc()).limit(limit))
         ).scalars().all()
         return [_card_out(c) for c in rows]
 
 
 @router.get("/cards/users/{user_id}/progress")
-async def review_progress(user_id: str):
-    """学习进度统计：复习页顶部进度区数据源。"""
+async def review_progress(user_id: str, session_id: str | None = None):
+    """学习进度统计：复习页顶部进度区数据源。session_id 给定 → 只统计该档案的卡。"""
     from sqlalchemy import select, func
     now = datetime.now(timezone.utc)
     async with session_scope() as s:
-        rows = (
-            await s.execute(
-                select(MemoryCard.status, MemoryCard.streak, MemoryCard.due_at)
-                .where(MemoryCard.user_id == user_id)
-            )
-        ).all()
+        q = select(MemoryCard.status, MemoryCard.streak, MemoryCard.due_at).where(
+            MemoryCard.user_id == user_id
+        )
+        if session_id:
+            q = q.where(MemoryCard.session_id == session_id)
+        rows = (await s.execute(q)).all()
     total = len(rows)
     archived = sum(1 for r in rows if r.status == "archived")
     active = [r for r in rows if r.status == "active"]
-    due_now = sum(1 for r in active if r.due_at and r.due_at <= now)
+    due_now = sum(1 for r in active if r.due_at and _aware(r.due_at) <= now)
     # 在途（active 但未到期）= 正在 3 天连续理解路上的卡
     in_flight = len(active) - due_now
     # 今日已复习：active 卡里 last_grade 不为空且 last_reviewed_at 在今天
@@ -123,17 +141,22 @@ async def review_progress(user_id: str):
 
 
 @router.get("/cards/users/{user_id}/all")
-async def all_cards(user_id: str, limit: int = Query(200, ge=1, le=1000)):
-    """全部卡片（含归档），按创建时间倒序。复习页的"卡片库"区数据源。"""
+async def all_cards(
+    user_id: str,
+    limit: int = Query(200, ge=1, le=1000),
+    session_id: str | None = None,
+):
+    """全部卡片（含归档），按创建时间倒序。复习页的"卡片库"区数据源。
+
+    session_id 给定 → 只列该问答档案的卡。
+    """
     from sqlalchemy import select
     async with session_scope() as s:
+        q = select(MemoryCard).where(MemoryCard.user_id == user_id)
+        if session_id:
+            q = q.where(MemoryCard.session_id == session_id)
         rows = (
-            await s.execute(
-                select(MemoryCard)
-                .where(MemoryCard.user_id == user_id)
-                .order_by(MemoryCard.created_at.desc())
-                .limit(limit)
-            )
+            await s.execute(q.order_by(MemoryCard.created_at.desc()).limit(limit))
         ).scalars().all()
         return [_card_out(c) for c in rows]
 
