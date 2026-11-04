@@ -4,7 +4,8 @@
 签名与返回形状不变，routes_qa.py 三个调用点零改动。
 
 - 词法腿：ORM select + content ILIKE OR 链（PG/sqlite 双方言可移植），应用侧
-  `sum(t in content for t in terms)` 打分，top20 rank。
+  `sum(t in content.lower() for t in terms)` 打分（大小写不敏感，与 ILIKE 同口径），
+  top20 rank。
 - 向量腿：`cosine_distance` 排序 + **embed_model == 当前模型过滤（混模型防线，永不省略）**
   + embedding IS NOT NULL；未配置 embedder / sqlite / embedder 抛任何异常 → 空向量腿
   （降级纯词法，不 crash）。检索用 retrieval_embedder（max_retries=1 快速失败）。
@@ -114,7 +115,11 @@ def pack_budget(snippets: list[str], max_chars: int) -> tuple[list[str], str]:
 # ---------------------------------------------------------------- 内部腿
 
 async def _lexical_leg(material_id: str, terms: list[str]) -> dict[int, int]:
-    """词法腿：ILIKE OR 链召回 + 应用侧打分排序，返回 {chunk_id: rank(1起)} top20。"""
+    """词法腿：ILIKE OR 链召回 + 应用侧打分排序，返回 {chunk_id: rank(1起)} top20。
+
+    打分必须与 ILIKE 同为大小写不敏感（terms 保留查询原文大小写）：不变量
+    「凡被 ILIKE 召回者 score>=1」，否则 0 分行进 lex rank 污染 RRF 与 matched。
+    """
     if not terms:
         return {}
     conds = [KnowledgeChunk.content.ilike(f"%{t}%") for t in terms]
@@ -128,8 +133,9 @@ async def _lexical_leg(material_id: str, terms: list[str]) -> dict[int, int]:
             )
             .all()
         )
+    terms_lower = [t.lower() for t in terms]  # 与 ILIKE 口径对齐，见 docstring 不变量
     scored = sorted(
-        ((r[0], sum(1 for t in terms if t in r[1])) for r in rows),
+        ((r[0], sum(1 for t in terms_lower if t in r[1].lower())) for r in rows),
         key=lambda x: (-x[1], x[0]),
     )
     return {cid: rank + 1 for rank, (cid, _sc) in enumerate(scored[:LEX_TOP])}

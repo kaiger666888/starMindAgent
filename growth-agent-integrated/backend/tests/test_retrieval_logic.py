@@ -175,6 +175,18 @@ async def test_gate_open_issues_single_embed(monkeypatch, counting_stub):
     assert counting_stub.embed_calls == 1
 
 
+# —— ⑦ 词法腿打分口径（假 session 隔离） ——
+
+async def test_lexical_leg_scoring_case_insensitive(monkeypatch):
+    # ILIKE 能召回但敏感打分为 0 的行（content "IngestRunner..." 对 term "ingest"）：
+    # 打分与 ILIKE 必须同口径，混合大小写行 score>=1，与精确小写命中行同分，
+    # 按 id 并列排序 —— 敏感打分下它会掉到精确命中行之后（0 分垫底）。
+    lex_rows = [(7, "IngestRunner handles uploads"), (8, "ingest pipeline internals")]
+    monkeypatch.setattr(rt, "session_scope", _scoped([lex_rows]))
+    ranks = await rt._lexical_leg("mat-1", ["ingest"])
+    assert ranks == {7: 1, 8: 2}
+
+
 # —— 完整组装（形状 + 前缀格式，假 session 隔离） ——
 
 class _ScriptedResult:
