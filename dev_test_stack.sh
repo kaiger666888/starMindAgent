@@ -58,7 +58,8 @@ if listening $BACKEND_PORT; then
 else
   # 密钥从仓库根 .env.local 加载（文件已被 .gitignore 忽略）；env 已有则直接用；
   # 两者皆无即明确报错退出（fail-fast），严禁硬编码进脚本（旧 key 已泄露进 git 历史）
-  [ -f "$ROOT/.env.local" ] && . "$ROOT/.env.local"
+  # set -a：source 进来的变量自动 export（否则 nohup 子进程拿不到 key，LLM 调用 Bearer 空值）
+  [ -f "$ROOT/.env.local" ] && { set -a; . "$ROOT/.env.local"; set +a; }
   : "${LLM_API_KEY:?LLM_API_KEY 未设置：请在环境变量中提供该值，或写入仓库根 .env.local（已被 .gitignore 忽略，严禁提交）。旧 key 已泄露，见 .planning/STATE.md}"
   export LLM_BACKEND=openai
   export LLM_BASE_URL=https://higress.devops.ecp.digitalvolvo.com/gateway/v1

@@ -15,7 +15,8 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-[ -f "$ROOT/.env.local" ] && . "$ROOT/.env.local"
+# set -a：source 进来的变量自动 export（否则 uvicorn 子进程拿不到 key，LLM 调用 Bearer 空值）
+[ -f "$ROOT/.env.local" ] && { set -a; . "$ROOT/.env.local"; set +a; }
 : "${LLM_API_KEY:?LLM_API_KEY 未设置：请在环境变量中提供该值，或写入仓库根 .env.local（已被 .gitignore 忽略，严禁提交）。旧 key 已泄露，见 .planning/STATE.md}"
 
 export LLM_BACKEND=openai
