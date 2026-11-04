@@ -38,6 +38,17 @@ def test_llm_timeouts_unchanged():
     assert settings.json_parse_timeout_s == 60.0
 
 
+def test_p4_llm_fields_defaults():
+    """P4 追加字段默认值：LLM 摘要文件上限 / 每工程概念配额。"""
+    assert settings.ingest_llm_max_files == 80
+    assert settings.ingest_max_concepts == 40
+    s = Settings(ingest_llm_max_files=8, ingest_max_concepts=3)
+    assert s.ingest_llm_max_files == 8
+    assert s.ingest_max_concepts == 3
+    assert isinstance(s.ingest_llm_max_files, int)
+    assert isinstance(s.ingest_max_concepts, int)
+
+
 def test_settings_still_frozen():
     """frozen 语义未破坏：赋值抛 FrozenInstanceError。"""
     assert dataclasses.is_dataclass(Settings)

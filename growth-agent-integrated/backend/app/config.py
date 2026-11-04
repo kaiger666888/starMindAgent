@@ -51,6 +51,10 @@ class Settings:
     ingest_chunk_line_overlap: int = int(os.getenv("INGEST_CHUNK_LINE_OVERLAP", "10"))
     ingest_embed_batch: int = int(os.getenv("INGEST_EMBED_BATCH", "32"))
     ingest_summary_timeout_s: float = float(os.getenv("INGEST_SUMMARY_TIMEOUT_S", "120"))
+    # P4 追加（LLM 分层提炼）：单工程进 LLM 摘要的文件上限（ARCHITECTURE S4 ≤80）
+    ingest_llm_max_files: int = int(os.getenv("INGEST_LLM_MAX_FILES", "80"))
+    # 每工程概念配额（PITFALLS R8：建节点前强制，防概念图膨胀）
+    ingest_max_concepts: int = int(os.getenv("INGEST_MAX_CONCEPTS", "40"))
     ingest_upload_max_bytes: int = int(os.getenv("INGEST_UPLOAD_MAX_BYTES", str(200 * 1024 * 1024)))
     # P2 补：上传 zip 落盘目录（retry 跨重启重读的持久化位置；grep 确认 P1 未交付后追加）
     ingest_upload_dir: str = os.getenv(
