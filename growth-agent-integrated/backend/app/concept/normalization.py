@@ -155,16 +155,20 @@ class ConceptNormalizer:
         self.embedder = embedder or MockEmbedder()
         self.judge = judge or MockLLMJudge()
 
-    async def normalize(self, item, qa_id: str, session_id: str) -> dict:
+    async def normalize(self, item, qa_id: str, session_id: str, *,
+                        domain_tag: str | None = None) -> dict:
         """对单个抽取概念跑三级流水线，返回归一化后的 concept 引用。
 
         item: schemas.ConceptItem
+        domain_tag（P4 additive，可选）：传入时启用「项目域隔离 guard」——
+        仅排除「异 project:* 域」节点的合并/召回；不带该参数（None）时
+        行为与历史逐字节一致（QA 导入路径零影响）。
         """
         t: Thresholds = threshold_service.get()
         name = item.name
 
         # —— 第一级：别名精确匹配 ——
-        hit = await self._alias_exact_match(name, session_id)
+        hit = await self._alias_exact_match(name, session_id, domain_tag)
         if hit:
             await self._audit(qa_id, session_id, name, hit["matched_alias"],
                               None, "merge", "alias_exact_match")
@@ -173,6 +177,7 @@ class ConceptNormalizer:
         # —— 第二级：embedding 召回 ——
         vec = await self.embedder.embed(name)
         candidates = await self.embedder.recall(vec, session_id, t.embedding_recall_topk)
+        candidates = await self._filter_recall(candidates, domain_tag)
         if candidates:
             best_id, best_sim = candidates[0]
             if best_sim >= t.embedding_high:
@@ -181,7 +186,7 @@ class ConceptNormalizer:
                 return self._resolve(best_id, item)
             if best_sim < t.embedding_low:
                 # 低于下界：保持独立，不进 LLM
-                node = await self._create_node(item, session_id)
+                node = await self._create_node(item, session_id, domain_tag)
                 await self._audit(qa_id, session_id, name, None,
                                   best_sim, "keep", f"embedding_low({best_sim:.3f})")
                 return self._resolve(node.concept_id, item)
@@ -203,7 +208,7 @@ class ConceptNormalizer:
                                   best_sim, "keep", verdict)
 
         # 全部未命中 -> 新建独立概念节点
-        node = await self._create_node(item, session_id)
+        node = await self._create_node(item, session_id, domain_tag)
         return self._resolve(node.concept_id, item)
 
     async def match_existing_only(self, name: str, session_id: str) -> dict | None:
@@ -218,7 +223,8 @@ class ConceptNormalizer:
         return None
 
     # —— 内部 ——
-    async def _alias_exact_match(self, name: str, session_id: str) -> dict | None:
+    async def _alias_exact_match(self, name: str, session_id: str,
+                                 domain_tag: str | None = None) -> dict | None:
         import json as _json
         from app.db import is_sqlite
         async with session_scope() as s:
@@ -227,6 +233,11 @@ class ConceptNormalizer:
                 rows = (await s.execute(select(ConceptNode))).scalars()
                 for row in rows:
                     if row.canonical_name == name or name in (row.aliases or []):
+                        # P4 域 guard：排除「异 project:* 域」节点
+                        # （preset/QA 'imported'/NULL 域仍可合并 —— 全局知识复用，仅项目间隔离）
+                        if domain_tag is not None and (row.domain_tag or "").startswith("project:") \
+                                and row.domain_tag != domain_tag:
+                            continue
                         return {"concept_id": row.concept_id,
                                 "matched_alias": name,
                                 "canonical_name": row.canonical_name}
@@ -234,14 +245,21 @@ class ConceptNormalizer:
             # canonical_name 精确匹配 或 aliases JSONB 包含
             # 用 first() 而非 scalar_one_or_none()：历史数据可能有重复节点
             # （同名 canonical 或多节点别名含同一 name），取第一个匹配即可归一化
+            cond = (
+                (ConceptNode.canonical_name == name)
+                # aliases 用 json.dumps 构造（概念名可能含双引号，f-string 拼接
+                # 会产生非法 JSON -> asyncpg InvalidTextRepresentationError）
+                | ConceptNode.aliases.op('@>')(cast(literal(_json.dumps([name])), JSONB))
+            )
+            if domain_tag is not None:
+                # P4 域 guard（PG 分支）：异 project:* 行被排除
+                cond = cond & ~(
+                    ConceptNode.domain_tag.like("project:%")
+                    & (ConceptNode.domain_tag != domain_tag)
+                )
             row = (
                 await s.execute(
-                    select(ConceptNode).where(
-                        (ConceptNode.canonical_name == name)
-                        # aliases 用 json.dumps 构造（概念名可能含双引号，f-string 拼接
-                        # 会产生非法 JSON -> asyncpg InvalidTextRepresentationError）
-                        | ConceptNode.aliases.op('@>')(cast(literal(_json.dumps([name])), JSONB))
-                    ).limit(1)
+                    select(ConceptNode).where(cond).limit(1)
                 )
             ).scalars().first()
             if row:
@@ -249,12 +267,36 @@ class ConceptNormalizer:
                         "matched_alias": name,
                         "canonical_name": row.canonical_name}
 
-    async def _create_node(self, item, session_id: str) -> ConceptNode:
+    async def _filter_recall(self, candidates: list[tuple[str, float]],
+                             domain_tag: str | None) -> list[tuple[str, float]]:
+        """P4 additive：embedding 召回候选的「项目间防火墙」。
+
+        单条 SELECT concept_id, domain_tag WHERE concept_id IN (...)，剔除
+        domain_tag LIKE 'project:%' 且 != domain_tag 的候选（recall 全局扫描的
+        项目间隔离）。domain_tag=None（QA 路径）时原样返回 —— 行为逐字节不变。
+        """
+        if domain_tag is None or not candidates:
+            return candidates
+        ids = [c[0] for c in candidates]
+        async with session_scope() as s:
+            rows = (await s.execute(
+                select(ConceptNode.concept_id, ConceptNode.domain_tag)
+                .where(ConceptNode.concept_id.in_(ids))
+            )).all()
+        keep = {
+            str(cid) for cid, tag in rows
+            if not (tag or "").startswith("project:") or tag == domain_tag
+        }
+        return [c for c in candidates if str(c[0]) in keep]
+
+    async def _create_node(self, item, session_id: str,
+                           domain_tag: str | None = None) -> ConceptNode:
         async with session_scope() as s:
             node = ConceptNode(
                 canonical_name=item.name,
                 aliases=list(item.aliases),
                 source="llm_extracted",
+                domain_tag=domain_tag,  # None 时与历史一致
             )
             s.add(node)
             await s.flush()

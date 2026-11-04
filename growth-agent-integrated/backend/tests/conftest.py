@@ -150,3 +150,20 @@ def fake_llm(monkeypatch):
     backend = FakeRoutingBackend()
     monkeypatch.setattr(infb, "default_backend", lambda: backend)
     return backend
+
+
+@pytest.fixture
+def no_audit(monkeypatch):
+    """sqlite mem_db 路径下 no-op 掉归一化审计写入。
+
+    背景：AuditLog.log_id 是 BigInteger PK，sqlite create_all 渲染 BIGINT（非 rowid
+    别名）自增失效 —— 与 knowledge_chunk.id 曾遇到的同款 ORM 缺口；tables.py 非 P4
+    领地（零 schema 变更契约），故测试侧 no-op。PG 真实审计写入由 test_ingest_db.py
+    验证（PG 侧 BIGSERIAL 由迁移接管）。
+    """
+    from app.concept import normalization as norm_mod
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(norm_mod.ConceptNormalizer, "_audit", _noop)
