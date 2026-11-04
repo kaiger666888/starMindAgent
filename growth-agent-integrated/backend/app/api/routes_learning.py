@@ -317,3 +317,27 @@ async def remediate_route_level(project_id: str, level_index: int):
         return await remediate_level(project_id, level_index)
     except DepthLimitReached as e:
         raise HTTPException(status_code=422, detail=str(e))
+
+
+class RouteCardsRequest(BaseModel):
+    level_index: Optional[int] = None
+
+
+@router.post("/projects/{project_id}/route/cards")
+async def generate_route_cards(project_id: str, req: RouteCardsRequest):
+    """按需生成路线记忆卡片（RTE-05，12–17 配额；默认只处理已 passed 层）。
+
+    幂等：唯一索引 (user_id, qa_id, concept_id) 去重，二次调用 created=0。
+    404 = 路线未生成；层未 passed 记 skipped_reason 不硬失败（R7 语义）。
+    """
+    from app.learning.route_cards import generate_route_cards as _generate
+
+    return await _generate(project_id, req.level_index)
+
+
+@router.get("/projects/{project_id}/route/cards")
+async def list_route_cards(project_id: str):
+    """路线卡汇总（source_level 非空）：新列出口（card_type/source_level/evidence_pointer）。"""
+    from app.learning.route_cards import list_route_cards as _list
+
+    return await _list(project_id)

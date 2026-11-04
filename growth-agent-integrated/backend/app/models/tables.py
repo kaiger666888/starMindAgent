@@ -230,6 +230,11 @@ class MemoryCard(Base):
     last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_grade: Mapped[str | None] = mapped_column(Text)
     generator_model: Mapped[str | None] = mapped_column(Text)
+    # 012 增列（P6 路线记忆卡片，R10 明文授权「复用现有卡片表 + 新增字段」）：
+    # 全部可空加性列，普通卡（worker/选段建卡）不读不写恒 NULL，路线卡才赋值。
+    card_type: Mapped[str | None] = mapped_column(Text)          # locate|module|why|trace|tradeoff|what_if
+    source_level: Mapped[int | None] = mapped_column(Integer)    # 来源路线级 1..4
+    evidence_pointer: Mapped[str | None] = mapped_column(Text)   # "path#symbol" 代码证据指针
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
