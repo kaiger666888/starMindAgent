@@ -35,8 +35,11 @@ log = logging.getLogger(__name__)
 # R7 配额（min, max）按级：2+3+4+3=12 下限、2+4+6+5=17 上限
 CARD_QUOTAS = {1: (2, 2), 2: (3, 4), 3: (4, 6), 4: (3, 5)}
 
-# 无概念卡哨兵：PG 唯一索引对 NULL 不去重（NULL ≠ NULL）——语义同
-# app.memory.cards._NO_CONCEPT_ID（并行工作领地，此处本地重声明避免 import）
+# 无概念卡哨兵（读侧归一化键）：与 app.memory.cards._NO_CONCEPT_ID 同款语义（并行工作
+# 领地，本地重声明避免 import）。P6 E2E 修正（Rule 1）：写侧不再把 None 映射成哨兵
+# —— memory_card.concept_id 带 FK → concept_node，哨兵行不存在库中，FK 开启的库
+# （PG 实证 / sqlite PRAGMA foreign_keys=ON）必然 IntegrityError → rollback 丢卡；
+# 写侧直插 NULL，无概念卡幂等由 generate_route_cards 的 null_done 读侧去重承担。
 _NO_CONCEPT_ID = "00000000-0000-0000-0000-000000000000"
 
 _EVIDENCE_CAP = 30      # 证据候选帽（R3 硬规范同族）
@@ -193,7 +196,7 @@ async def _make_route_card(question: str, answer: str, concept_name: str,
 
 
 # ---------------------------------------------------------------------------
-# 插卡（哨兵 + flush 冲突回滚跳过 —— 语义同 app.memory.cards._insert_card）
+# 插卡（flush 冲突回滚跳过 —— 语义同 app.memory.cards._insert_card）
 # ---------------------------------------------------------------------------
 
 async def _insert_route_card(
@@ -203,12 +206,18 @@ async def _insert_route_card(
     generator_model: str, card_type: str | None, source_level: int | None,
     evidence_pointer: str | None,
 ) -> str | None:
-    """插路线卡（幂等：唯一索引冲突静默跳过）。返回 card_id 或 None。"""
+    """插路线卡（幂等：唯一索引冲突静默跳过）。返回 card_id 或 None。
+
+    concept_id=None 直插 NULL（P6 E2E 修正，Rule 1）：memory_card.concept_id 带 FK →
+    concept_node，零值哨兵行不存在库中，原「None -> 哨兵」写法在 FK 开启的库（PG 实证、
+    sqlite PRAGMA foreign_keys=ON 同样）必然 IntegrityError → rollback → 静默丢卡。
+    无概念卡的幂等改由读侧 null-concept 去重键承担（见 generate_route_cards 的
+    null_done 集合），哨兵常量保留为读侧归一化键语义（与 cards.py 读侧同款）。
+    """
     async with session_scope() as s:
         card = MemoryCard(
             user_id=user_id,
-            # None -> 零值哨兵：无概念卡也吃唯一索引去重（语义同 cards.py）
-            concept_id=concept_id or _NO_CONCEPT_ID,
+            concept_id=concept_id,   # NULL 合法（FK 不校验 NULL），去重走读侧 null_done
             qa_id=qa_id,
             session_id=session_id,
             concept_name=concept_name or "未命名概念",
@@ -290,16 +299,22 @@ async def generate_route_cards(project_id: str, level_index: int | None = None) 
                 continue
             scope_levels.append(lv)
 
-        # 既有卡集合（哨兵归一化后比对）
+        # 既有卡集合（真实概念锚 → (qa_id, concept_id) 对；无概念锚 → null-concept 去重键）。
+        # NULL concept_id 不吃唯一索引（PG/sqlite 同语义），无概念卡的幂等在此应用级承担：
+        # 同 (user, qa, concept NULL, source_level 非空) 的路线卡已存在 → 跳过该锚。
         done: set[tuple[str, str]] = set()
+        null_done: set[str] = set()
         if all_qa_ids:
             rows = (await s.execute(
-                select(MemoryCard.qa_id, MemoryCard.concept_id)
+                select(MemoryCard.qa_id, MemoryCard.concept_id,
+                       MemoryCard.source_level)
                 .where(MemoryCard.user_id == user_id,
                        MemoryCard.qa_id.in_(all_qa_ids))
             )).all()
-            done = {(str(r.qa_id), str(r.concept_id) if r.concept_id else _NO_CONCEPT_ID)
-                    for r in rows}
+            done = {(str(r.qa_id), str(r.concept_id))
+                    for r in rows if r.concept_id is not None}
+            null_done = {str(r.qa_id) for r in rows
+                         if r.concept_id is None and r.source_level is not None}
 
         # 逐层构锚（读侧全部素材在块内取齐，写侧只插卡）
         plans: list[dict] = []
@@ -340,7 +355,8 @@ async def generate_route_cards(project_id: str, level_index: int | None = None) 
                 if first_qa:
                     anchors.append((first_qa, None, ""))
 
-            fresh = [a for a in anchors if (a[0], a[1] or _NO_CONCEPT_ID) not in done]
+            fresh = [a for a in anchors
+                     if ((a[0], a[1]) not in done if a[1] else a[0] not in null_done)]
             existing_n = len(anchors) - len(fresh)
             # 既有卡（含 worker 建的同锚普通卡）占用该层配额帽：剩余配额 = max - existing。
             # 否则锚空间（题×概念）大于帽时，二次生成会换一批 (qa, concept) 组合继续建卡，

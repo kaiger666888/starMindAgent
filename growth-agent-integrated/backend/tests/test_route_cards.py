@@ -371,3 +371,35 @@ async def test_route_cards_404_chain(mem_db, card_llm):
 
     assert await routes_learning.list_route_cards(pid) == []
     assert await routes_learning.list_route_cards(str(uuid.uuid4())) == []
+
+
+@pytest.mark.asyncio
+async def test_no_concept_anchor_null_insert_fk_safe(mem_db, card_llm):
+    """无概念兜底锚（模板路线无 UUID 目标概念）→ 直插 concept_id=NULL（FK 安全）。
+
+    P6 E2E 修正（Rule 1）：原「None -> 零值哨兵」写法在 FK 开启的库必然
+    IntegrityError → rollback 静默丢卡（PG 实证 created=0）；幂等改由读侧
+    null_done 去重承担 —— 二次生成 created==0。
+    """
+    pid, material_id, session_id = await _seed_project()
+    await _seed_full_route(pid, session_id, material_id, questions_per_level=3,
+                           checked=2, concepts_per_level=0)   # 模板路线：无 UUID 概念
+
+    req = routes_learning.RouteCardsRequest(level_index=1)
+    out = await routes_learning.generate_route_cards(pid, req)
+    assert out["created"] == 1          # 唯一无概念兜底锚（首启动题 × NULL）
+    assert out["per_level"][0]["shortfall"] == 1   # min=2 - created=1 → 素材不足记 shortfall
+
+    rows = await routes_learning.list_route_cards(pid)
+    assert len(rows) == 1
+    async with session_scope() as s:
+        row = (await s.execute(
+            select(route_cards.MemoryCard).where(
+                route_cards.MemoryCard.card_id == rows[0]["card_id"]))).scalar_one()
+        assert row.concept_id is None               # FK 安全（哨兵不落库）
+        assert row.source_level == 1
+
+    # 二次生成：null-concept 去重键命中 → created==0（幂等语义保持）
+    out2 = await routes_learning.generate_route_cards(pid, req)
+    assert out2["created"] == 0
+    assert out2["per_level"][0]["skipped_existing"] == 1
