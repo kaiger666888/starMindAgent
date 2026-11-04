@@ -78,6 +78,30 @@ async def list_sessions(user_id: str, limit: int = 50) -> list[dict]:
             )
         ).all()
         root_q = {r.session_id: r.question for r in root_q_rows}
+        # 无根层的脏数据兜底：取每会话 created_at 最新一条 question（窗口函数，PG/sqlite 通用）
+        if len(root_q) < len(session_ids):
+            _sq = (
+                select(
+                    QAStep.session_id,
+                    QAStep.question,
+                    func.row_number()
+                    .over(
+                        partition_by=QAStep.session_id,
+                        order_by=QAStep.created_at.desc(),
+                    )
+                    .label("rn"),
+                )
+                .where(QAStep.session_id.in_(session_ids))
+                .subquery()
+            )
+            _rows = (
+                await s.execute(
+                    select(_sq.c.session_id, _sq.c.question).where(_sq.c.rn == 1)
+                )
+            ).all()
+            last_q = {r.session_id: r.question for r in _rows}
+        else:
+            last_q = {}
         return [
             {
                 "session_id": str(sess.session_id),
