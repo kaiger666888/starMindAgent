@@ -70,3 +70,115 @@ def suggest_remediation(started_slot_count: int, score: int,
     只启动 1 题说明学习者还在层内探索，不打扰；启动 ≥2 但未达线才提示「建议先修复」。
     """
     return started_slot_count >= 2 and score < threshold
+
+
+# ---------------------------------------------------------------------------
+# DB 聚合（P6 Task 3，CLO-01 / R8）——读侧派生确定性状态，读时现算永远新鲜
+# ---------------------------------------------------------------------------
+
+async def get_route_mastery(project_id: str) -> dict | None:
+    """单项目路线掌握度画像（route 缺失 → None）。
+
+    每层 {status: "open"|"mastered", checkpoint_score, fading, remediation, started}
+    （open=derive 的 pending/active、mastered=passed；started 为 UI「有启动」● 态判据）；
+    顶层 {project_id, name, planner, levels, levels_passed, route_complete,
+    first_pass_streak}。
+    """
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.learning.route_service import derive_level_status
+    from app.models.tables import CodeProject, ExploreRoute, ExploreRouteLevel, QAStep
+
+    async with session_scope() as s:
+        route = (await s.execute(
+            select(ExploreRoute).where(ExploreRoute.project_id == project_id)
+        )).scalar_one_or_none()
+        if route is None:
+            return None
+        proj = (await s.execute(
+            select(CodeProject.name).where(CodeProject.project_id == project_id)
+        )).scalar_one_or_none()
+        levels = (await s.execute(
+            select(ExploreRouteLevel)
+            .where(ExploreRouteLevel.route_id == route.route_id)
+            .order_by(ExploreRouteLevel.level_index)
+        )).scalars().all()
+
+        all_qa_ids = {str(v) for lv in levels
+                      for v in ((lv.payload or {}).get("started_qa") or {}).values()}
+        qa_checked: dict[str, bool] = {}
+        if all_qa_ids:
+            rows = (await s.execute(
+                select(QAStep.qa_id, QAStep.checked).where(QAStep.qa_id.in_(all_qa_ids))
+            )).all()
+            qa_checked = {str(r.qa_id): bool(r.checked) for r in rows}
+
+        levels_out: dict[str, dict] = {}
+        ctx: list[dict] = []
+        levels_passed = 0
+        for lv in levels:
+            payload = dict(lv.payload or {})
+            started = {str(k): str(v)
+                       for k, v in (payload.get("started_qa") or {}).items()}
+            derived = derive_level_status(started, qa_checked)
+            if derived == "passed":
+                levels_passed += 1
+            has_remediation = bool(payload.get("remediation"))
+            ctx.append({"level_index": lv.level_index, "status": derived,
+                        "has_remediation": has_remediation})
+            levels_out[str(lv.level_index)] = {
+                "status": "mastered" if derived == "passed" else "open",
+                "checkpoint_score": checkpoint_score(started, qa_checked),
+                "fading": None,        # fading_map 第二遍填充
+                "remediation": payload.get("remediation"),
+                "started": bool(started),
+            }
+
+    fading_map = compute_fading(ctx)
+    for n, out in levels_out.items():
+        out["fading"] = fading_map.get(int(n), {"active": False, "based_on": []})
+    # first_pass_streak：从头数连续首轮过层数（与 compute_fading 的前缀语义一致）
+    streak = 0
+    for c in ctx:
+        if c["status"] == "passed" and not c["has_remediation"]:
+            streak += 1
+        else:
+            break
+    return {
+        "project_id": project_id,
+        "name": proj or "",
+        "planner": route.planner,
+        "levels": levels_out,
+        "levels_passed": levels_passed,
+        "route_complete": levels_passed == 4,
+        "first_pass_streak": streak,
+    }
+
+
+async def collect_user_route_mastery(user_id: str) -> dict:
+    """用户全项目路线掌握度聚合：{project_id: get_route_mastery 形状 | {name, route: false}}。"""
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.models.tables import CodeProject, ExploreRoute
+
+    async with session_scope() as s:
+        projects = (await s.execute(
+            select(CodeProject)
+            .where(CodeProject.user_id == user_id)
+            .order_by(CodeProject.created_at)
+        )).scalars().all()
+        with_route = {str(r.project_id) for r in (
+            await s.execute(select(ExploreRoute.project_id))).all()}
+
+    out: dict = {}
+    for p in projects:
+        pid = str(p.project_id)
+        if pid in with_route:
+            mastery = await get_route_mastery(pid)
+            if mastery is not None:
+                out[pid] = mastery
+                continue
+        out[pid] = {"name": p.name or "", "route": False}
+    return out

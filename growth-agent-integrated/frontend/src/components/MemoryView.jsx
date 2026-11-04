@@ -186,6 +186,15 @@ function ProfileCard({ profile, refreshing, onRefresh, loading }) {
         <ConceptCol title="感兴趣" items={interests} tone="interest" />
       </div>
 
+      {profile.route_mastery && Object.keys(profile.route_mastery).length > 0 && (
+        <div style={s.routeMasteryBox}>
+          <div style={s.conceptColTitle}>工程路线</div>
+          {Object.entries(profile.route_mastery).map(([pid, m]) => (
+            <RouteMasteryRow key={pid} mastery={m} />
+          ))}
+        </div>
+      )}
+
       <button style={s.refreshBtn} onClick={onRefresh} disabled={refreshing}>
         {refreshing ? '正在重新总结…' : (profile.stale ? '刷新画像（含新问答）' : '重新总结')}
       </button>
@@ -198,8 +207,33 @@ function ProfileCard({ profile, refreshing, onRefresh, loading }) {
   )
 }
 
-function ConceptCol({ title, items, tone }) {
+// 工程路线掌握度行（P6 route_mastery）：mastered=✓ / open 有启动=● / 其余=○
+function RouteMasteryRow({ mastery }) {
+  if (mastery.route === false) {
+    return <div style={s.routeRow}>{mastery.name || '未命名工程'} · 路线未生成</div>
+  }
+  const levels = mastery.levels || {}
+  const badges = [1, 2, 3, 4].map((n) => {
+    const lv = levels[String(n)]
+    if (!lv) return `L${n}○`
+    if (lv.status === 'mastered') return `L${n}✓`
+    if (lv.started) return `L${n}●`
+    return `L${n}○`
+  }).join(' ')
+  const fadingCount = [1, 2, 3, 4].filter((n) => levels[String(n)]?.fading?.active).length
   return (
+    <div style={s.routeRow}>
+      <span style={s.routeName}>{mastery.name || '未命名工程'}</span>
+      <span style={s.routeBadges}>{badges}</span>
+      <span style={s.routeMeta}>
+        {mastery.levels_passed || 0}/4 层
+        {fadingCount > 0 && ` · 引导降档 ×${fadingCount}`}
+      </span>
+    </div>
+  )
+}
+
+function ConceptCol({ title, items, tone }) {  return (
     <div style={s.conceptCol}>
       <div style={s.conceptColTitle}>{title} · {items.length}</div>
       {items.length === 0 ? (
@@ -571,6 +605,17 @@ const s = {
   },
   recommendText: { fontSize: 14, color: 'var(--ink-read)', fontFamily: 'var(--sans)', lineHeight: 1.6 },
   conceptGrid: { display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 18, marginBottom: 20 },
+  routeMasteryBox: {
+    marginTop: 16, marginBottom: 16, paddingTop: 14,
+    borderTop: '1px solid var(--rule-soft)', display: 'grid', gap: 6,
+  },
+  routeRow: {
+    display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap',
+    fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--ink-soft)',
+  },
+  routeName: { color: 'var(--ink)' },
+  routeBadges: { letterSpacing: '0.06em' },
+  routeMeta: { color: 'var(--ink-faint)' },
   conceptCol: {},
   conceptColTitle: {
     fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-soft)',

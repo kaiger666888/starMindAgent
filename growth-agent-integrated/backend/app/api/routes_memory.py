@@ -4,18 +4,35 @@
   GET    /memory/sessions/{session_id}               会话详情(完整 QA 步骤树)
   GET    /memory/sessions/{session_id}/export       结构化导出(md 手账/json 备份)
   DELETE /memory/sessions/{session_id}               删除会话足迹(steps/edges 级联)
-  GET    /memory/users/{user_id}/profile             读学习画像(stale 标志)
+  GET    /memory/users/{user_id}/profile             读学习画像(stale 标志 + P6 route_mastery)
   POST   /memory/users/{user_id}/profile/refresh     触发 LLM 重新总结画像
 """
 from __future__ import annotations
+
+import logging
+
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
+from typing import Optional
 
 from app.memory import service
 from app.memory.export import export_session
 from app.schemas import SessionSummary, SessionDetail, ProfileResponse
 
+log = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/memory", tags=["memory"])
+
+
+class ProfileWithRouteResponse(ProfileResponse):
+    """画像响应 + P6 工程路线掌握度（CLO-01 读侧合并，ORCH-6）。
+
+    routes_memory 本地子类扩展 —— ProfileResponse 定义在 app/schemas（非 P6 声明
+    编辑面），子类化把改动收在本文件；wire 契约等价（响应携带 route_mastery 字段），
+    MCP learning_profile 免费受益。
+    """
+
+    route_mastery: Optional[dict] = None
 
 
 @router.get("/users/{user_id}/sessions", response_model=list[SessionSummary])
@@ -61,11 +78,20 @@ async def delete_session(session_id: str):
     return {"deleted": out}
 
 
-@router.get("/users/{user_id}/profile", response_model=ProfileResponse)
+@router.get("/users/{user_id}/profile", response_model=ProfileWithRouteResponse)
 async def get_profile(user_id: str):
     out = await service.get_profile(user_id)
     if out is None:
         raise HTTPException(status_code=404, detail=f"profile for {user_id} not found, refresh first")
+    # ==== P6 学习闭环：route_mastery 读侧合并（ORCH-6）====
+    # route_mastery 是 DB 派生的确定性状态（非 LLM 观点），读时现算永远新鲜，
+    # 绕开 refresh 的 fresh/no_data 早退路径；勾子放本文件刻意避开并行工作
+    # 正在改的 service.py。合并失败绝不阻塞画像读取。
+    try:
+        from app.learning.route_mastery import collect_user_route_mastery
+        out["route_mastery"] = await collect_user_route_mastery(user_id)
+    except Exception as e:
+        log.warning("route_mastery merge failed for %s: %s", user_id, e)
     return out
 
 
