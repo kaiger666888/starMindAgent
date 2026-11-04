@@ -26,19 +26,23 @@ starMindAgent (sMA) 是一个「概念探索式学习智能体」：用户提问
 - ✓ 阅读区（行内概念 chip、选段追问、KaTeX/Mermaid 渲染）— existing
 - ✓ knowledge_chunk 表（pgvector HNSW 1024 维、chunk_type/source_path/language 字段，migration 009）— schema 就绪但无读写代码
 
+### Validated (本里程碑交付，2026-11-04)
+
+- ✓ 工程导入（zip/目录 → 过滤/redact → AST 分块 → 可检索 chunks，断点续传/取消/孤儿回收）— Phase 2
+- ✓ 代码感知分块（Python/JS/TS AST 级 + 行级降级，函数/类不切断）— Phase 2
+- ✓ 真实 Embedding 检索（bge-m3 客户端 + RRF 混合检索 + 词法降级 + source_path 证据）— Phase 3
+- ✓ 工程级理解提炼（文件/模块摘要 → 五节全景报告 → L0 底座，硬预算 + 非 LLM 兜底）— Phase 4
+- ✓ 工程概念图（origin='domain_graph' 首次落地，domain_tag 隔离 + 配额）— Phase 4
+- ✓ 由浅入深探索路线（4 层 L1 全景→L4 细节，认知心理学规格 R1-R10，LLM 挂掉退模板）— Phase 5
+- ✓ 学习闭环（checkpoint 3题≥2对、remediation、fading、路线卡片、画像 route_mastery、概念图路线视图 ≤30 节点）— Phase 6
+- ✓ MCP 4 新工具（import_project/get_import_status/get_project_route/start_route_level，stdio 冒烟过）— Phase 6
+- ✓ 运维加固（迁移 010-012 幂等、门控修复、密钥出库、sqlite 回退保留）— Phase 1
+
 ### Active
 
-<!-- 本里程碑要建的能力（假设，交付后转 Validated） -->
+<!-- 当前无（里程碑代码交付完成；待人工 rotate key 后做真栈 LLM E2E 复验） -->
 
-- [ ] 工程导入：选择/上传一个本地工程目录（或 zip），自动解析为「工程材料」
-- [ ] 代码感知分块：按文件类型切分代码/文档为 knowledge_chunk（chunk_type='code'/'doc'，含 source_path/language）
-- [ ] 真实 Embedding 检索：bge-m3（1024 维）写入 knowledge_chunk.embedding，词汇检索升级为混合检索
-- [ ] 工程级理解提炼：分块 → LLM 逐文件/模块摘要 → 工程全景（架构、技术栈、关键手段）
-- [ ] 工程概念图：提炼出的关键概念/架构/技术手段进入概念图（新 origin 或 domain_graph 落地）
-- [ ] 由浅入深探索路线：基于认知心理学原理的分层路线（L1 全景 → L2 子系统 → L3 关键机制 → …），每层有引导问题与预期掌握目标
-- [ ] 路线与探索树打通：路线层 = 引导问题，点击即发起该层的 QA 探索，进度可追踪
-- [ ] 与现有亮点结合：抽取的概念进三态概念图；学到的新概念可生成记忆卡片；学习画像反映工程掌握度
-- [ ] MCP 暴露：import_project / exploration_route 等工具，让 ZCode 等 agent 可直接用
+(暂无 — 下一里程碑待定)
 
 ### Out of Scope
 
@@ -94,4 +98,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-11-03 after initialization (codebase-to-concept-kb milestone)*
+*Last updated: 2026-11-04 after milestone code-complete (all 6 phases executed)*
