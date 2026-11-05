@@ -227,6 +227,13 @@ export function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
+// —— 学习数据推送：手动触发一次快照备份 + webhook 日报（每日定时由后端 worker 负责）——
+export async function pushNow() {
+  const res = await fetch(`${BASE}/sync/push`, { method: 'POST' })
+  if (!res.ok) throw new Error(`push failed: ${res.status}`)
+  return res.json()
+}
+
 export async function getProfile(userId) {
   const res = await fetch(`${BASE}/memory/users/${userId}/profile`)
   if (!res.ok && res.status !== 404) throw new Error(`get profile failed: ${res.status}`)

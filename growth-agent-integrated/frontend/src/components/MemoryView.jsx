@@ -26,6 +26,8 @@ export default function MemoryView() {
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState(null)
   const [expanded, setExpanded] = useState(null) // session_id
+  const [pushing, setPushing] = useState(false)
+  const [pushMsg, setPushMsg] = useState(null)
 
   async function loadAll(id) {
     setError(null)
@@ -80,13 +82,37 @@ export default function MemoryView() {
     setUidInput('')
   }
 
+  // 学习数据推送：手动触发一次快照备份 + webhook 日报（每日定时由后端 worker 负责）
+  async function onPush() {
+    setPushing(true)
+    setPushMsg(null)
+    try {
+      const r = await api.pushNow()
+      const mb = (r.snapshot_bytes / 1024 / 1024).toFixed(1)
+      setPushMsg(
+        `已备份 ${r.snapshot_file}（${mb} MB）` + (r.webhook_sent ? '，日报已推送' : ''))
+    } catch (e) {
+      setPushMsg(e.message || '推送失败')
+    } finally {
+      setPushing(false)
+    }
+  }
+
   return (
     <div style={s.wrap}>
       <GrowthCurve qaCount={profile?.qa_count || 0} />
       <header style={s.header}>
         <h2 style={s.title}>成长档案</h2>
         <span style={s.uid}>@{uid}</span>
+        <button
+          style={{ ...s.uidBtn, marginLeft: 'auto' }}
+          onClick={onPush}
+          disabled={pushing}
+        >
+          {pushing ? '推送中…' : '立即推送'}
+        </button>
       </header>
+      {pushMsg && <div style={s.pushMsg}>{pushMsg}</div>}
 
       <div style={s.uidRow}>
         <input
@@ -573,6 +599,9 @@ const s = {
     padding: '6px 12px', fontSize: 12, background: 'transparent', color: 'var(--settled)',
     border: '1px solid var(--settled)', borderRadius: 'var(--r-sm)', cursor: 'pointer',
     fontFamily: 'var(--sans)', transition: 'all 0.15s',
+  },
+  pushMsg: {
+    fontSize: 12, color: 'var(--ink-soft)', fontFamily: 'var(--mono)', marginBottom: 12,
   },
   error: {
     padding: '8px 12px', marginBottom: 16, fontSize: 13,
