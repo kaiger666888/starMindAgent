@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.api import qa_router, concept_router, harness_router, memory_router, learning_router, cards_router
+from app.api import qa_router, concept_router, harness_router, memory_router, learning_router, cards_router, sync_router
 from app.inference import backfill_queue, backfill_processor
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -34,6 +34,10 @@ async def lifespan(app: FastAPI):
     from app.memory.cards import card_worker
     card_worker.start()
     log.info("memory card worker started")
+    # 学习数据推送：每日 PUSH_TIME 快照备份 + 可选 webhook 日报（旁路，失败不阻塞）
+    from app.sync.worker import push_worker
+    push_worker.start()
+    log.info("push worker started (daily %s)", settings.push_time)
     # 启动：seed 预置核心概念（需求五"预置+LLM补充"）
     try:
         from app.concept import concept_service
@@ -52,6 +56,7 @@ async def lifespan(app: FastAPI):
     if h.pool:
         await h.pool.stop()
     await card_worker.stop()
+    await push_worker.stop()
 
 
 app = FastAPI(
@@ -71,6 +76,7 @@ app.include_router(harness_router)
 app.include_router(memory_router)
 app.include_router(learning_router)
 app.include_router(cards_router)
+app.include_router(sync_router)
 
 
 @app.get("/health")
@@ -94,5 +100,7 @@ async def root():
                       "/memory/cards/users/{user_id}/due",
                       "/memory/cards/users/{user_id}/progress",
                       "/memory/cards/users/{user_id}/from-selection",
-                      "/memory/cards/{card_id}/grade"],
+                      "/memory/cards/{card_id}/grade",
+                      "/sync/push",
+                      "/sync/status"],
     }
