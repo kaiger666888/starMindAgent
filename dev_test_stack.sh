@@ -62,8 +62,8 @@ else
   [ -f "$ROOT/.env.local" ] && { set -a; . "$ROOT/.env.local"; set +a; }
   : "${LLM_API_KEY:?LLM_API_KEY 未设置：请在环境变量中提供该值，或写入仓库根 .env.local（已被 .gitignore 忽略，严禁提交）。旧 key 已泄露，见 .planning/STATE.md}"
   export LLM_BACKEND=openai
-  export LLM_BASE_URL=https://higress.devops.ecp.digitalvolvo.com/gateway/v1
-  export LLM_MODEL=deepseek-v4.1-flash
+  export LLM_BASE_URL=https://ai-nexus-apisix-internal.prod.ecp.digitalvolvo.com/v1
+  export LLM_MODEL=kimi-k3.1-pro
   export DATABASE_URL="postgresql+asyncpg://dev:dev@localhost:5432/$TEST_DB"
   cd "$ROOT/growth-agent-integrated/backend"
   find app -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true

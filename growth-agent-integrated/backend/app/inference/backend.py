@@ -258,6 +258,11 @@ class OpenAICompatibleBackend:
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
         if temperature is not None:
+            # 网关对部分模型锁温度：kimi-k3.1-pro 仅允许 0.6，其他值 400
+            # （InvalidParameter `temperature` only 0.6 is allowed，实测 2026-12-09）。
+            # 显式 0.6 而非省略，保住「温度显式下发可复现」的初衷。
+            if "kimi" in self.model.lower():
+                temperature = 0.6
             payload["temperature"] = temperature
         if not self.thinking_enabled:
             # 关闭思考：网关直接吐 content，首 token 秒回

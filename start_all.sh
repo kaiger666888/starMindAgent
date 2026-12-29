@@ -40,10 +40,10 @@ else
   # set -a：source 进来的变量自动 export（否则 nohup 子进程拿不到 key，LLM 调用 Bearer 空值）
   [ -f "$ROOT/.env.local" ] && { set -a; . "$ROOT/.env.local"; set +a; }
   : "${LLM_API_KEY:?LLM_API_KEY 未设置：请在环境变量中提供该值，或写入仓库根 .env.local（已被 .gitignore 忽略，严禁提交）。旧 key 已泄露，见 .planning/STATE.md}"
-  # LLM 网关选择固化（与 start_backend.sh 一致）：higress openai 兼容
+  # LLM 网关选择固化（与 start_backend.sh 一致）：ai-nexus openai 兼容
   export LLM_BACKEND=openai
-  export LLM_BASE_URL=https://higress.devops.ecp.digitalvolvo.com/gateway/v1
-  export LLM_MODEL=deepseek-v4.1-flash
+  export LLM_BASE_URL=https://ai-nexus-apisix-internal.prod.ecp.digitalvolvo.com/v1
+  export LLM_MODEL=kimi-k3.1-pro
   cd "$ROOT/growth-agent-integrated/backend"
   nohup python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 \
     > /tmp/starMind_backend.log 2>&1 &
