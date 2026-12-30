@@ -215,7 +215,8 @@ class QAStepRepository:
 
     # —— fork 下钻子 QAStep ——
     async def fork_child(self, session_id: str, parent_qa_id: str,
-                         concept_id: str, question: str | None) -> CreatedQA:
+                         concept_id: str, question: str | None, *,
+                         from_concept_id: str | None = None) -> CreatedQA:
         async with session_scope() as s:
             parent = (
                 await s.execute(
@@ -239,16 +240,19 @@ class QAStepRepository:
                 material_id=parent.material_id,
             )
             s.add(child)
-            # 记录 user_click 边（状态一）：source 取父 QAStep 首个已抽取概念，target 为被下钻概念
-            # target 非 UUID（前端"标为概念下钻"的 local_* 临时 id）时跳过建边，
-            # 否则 asyncpg 编码炸 DataError 导致整个 fork 500
-            parent_concepts = parent.extracted_concept_ids or []
-            if parent_concepts and _is_uuid(concept_id):
-                stmt = pg_insert(ConceptEdge).values(
-                    session_id=session_id, source_id=parent_concepts[0],
-                    target_id=concept_id, origin="user_click",
-                ).on_conflict_do_nothing()
-                await s.execute(stmt)
+            # A parent question can mention many things. Extraction order
+            # does not tell us which concept the reader was following.
+            if (_is_uuid(from_concept_id) and _is_uuid(concept_id)
+                    and from_concept_id != concept_id and parent.session_id == session_id):
+                from app.concept.graph import session_contains
+
+                pair = {from_concept_id, concept_id}
+                if await session_contains(s, parent, pair):
+                    stmt = pg_insert(ConceptEdge).values(
+                        session_id=session_id, source_id=from_concept_id,
+                        target_id=concept_id, origin="user_click", relation_type="follow_up",
+                    ).on_conflict_do_nothing()
+                    await s.execute(stmt)
             await s.flush()
             return CreatedQA(qa_id=child.qa_id, question=child.question)
 

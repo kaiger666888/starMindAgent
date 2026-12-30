@@ -132,7 +132,7 @@ async def get_session_detail(session_id: str) -> dict:
                     QAStep.qa_id, QAStep.parent_qa_id, QAStep.question,
                     QAStep.answer, QAStep.status, QAStep.depth,
                     QAStep.extracted_concept_ids, QAStep.created_at,
-                    QAStep.checked,
+                    QAStep.checked, QAStep.material_id, QAStep.layer_summary,
                 )
                 .where(QAStep.session_id == session_id)
                 .order_by(QAStep.created_at)
@@ -151,7 +151,12 @@ async def get_session_detail(session_id: str) -> dict:
                     "answer": r.answer,
                     "status": r.status,
                     "depth": r.depth,
-                    "extracted_concept_ids": r.extracted_concept_ids or [],
+                    "material_id": str(r.material_id) if r.material_id else None,
+                    "layer_summary": r.layer_summary,
+                    "extracted_concept_ids": (
+                        [v for v in r.extracted_concept_ids if isinstance(v, str) and v]
+                        if isinstance(r.extracted_concept_ids, list) else []
+                    ),
                     "created_at": r.created_at.isoformat() if r.created_at else None,
                     "checked": bool(r.checked),
                 }

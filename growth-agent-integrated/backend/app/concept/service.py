@@ -13,12 +13,14 @@ import asyncio
 import logging
 from typing import Optional
 
-from sqlalchemy import select, update, func, delete
+from sqlalchemy import select, update, func
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.db import session_scope
-from app.models.tables import ConceptNode, ConceptEdge, AuditLog, QASession, QAStep
+from app.models.tables import ConceptNode, ConceptEdge, AuditLog, QAStep
 from app.concept.audit import replay_undo
+from app.concept.graph import session_graph, global_graph
+from app.concept.extensions import suggest
 
 log = logging.getLogger(__name__)
 
@@ -105,99 +107,19 @@ class ConceptService:
     # —— get_graph：单表按 origin 派生三状态视图 ——
     async def get_graph(self, session_id: str,
                         origin_filter: Optional[list[str]] = None) -> dict:
-        origins = origin_filter or ["user_click", "co_occurrence", "domain_graph"]
         async with session_scope() as s:
-            # 节点：本会话涉及的所有概念
-            node_ids_q = (
-                select(func.distinct(ConceptEdge.target_id)).where(ConceptEdge.session_id == session_id)
-                .union(
-                    select(func.distinct(ConceptEdge.source_id)).where(ConceptEdge.session_id == session_id)
-                )
-            )
-            node_ids = [r[0] for r in (await s.execute(node_ids_q)).all()]
-            nodes = []
-            if node_ids:
-                rows = (
-                    await s.execute(select(ConceptNode).where(ConceptNode.concept_id.in_(node_ids)))
-                ).scalars().all()
-                nodes = [{
-                    "concept_id": n.concept_id, "canonical_name": n.canonical_name,
-                    "aliases": n.aliases, "domain_tag": n.domain_tag,
-                    "source": n.source, "explore_count": n.explore_count,
-                } for n in rows]
-
-            # 边：按 origin 分组（前端按视图筛选即可）
-            edges_q = select(ConceptEdge).where(
-                ConceptEdge.session_id == session_id,
-                ConceptEdge.origin.in_(origins),
-            )
-            edges = [{
-                "edge_id": e.edge_id, "source_id": e.source_id, "target_id": e.target_id,
-                "relation_type": e.relation_type, "origin": e.origin,
-            } for e in (await s.execute(edges_q)).scalars().all()]
-
-            # 按来源分组派生三状态视图（也可由 DB view 派生）
-            by_origin = {o: [e for e in edges if e["origin"] == o] for o in
-                         ["user_click", "co_occurrence", "domain_graph"]}
-            return {
-                "session_id": session_id, "nodes": nodes,
-                "edges": edges,
-                "views": by_origin,  # 三状态视图
-            }
+            graph = await session_graph(s, session_id, origin_filter)
+            return {"session_id": session_id, **graph}
 
     async def get_global_graph(self, user_id: Optional[str] = None,
                                origin_filter: Optional[list[str]] = None) -> dict:
-        """全局概念图：跨 session 聚合（需求五节"概念图全局聚合"）。
-
-        新问题开新树，但图上自然把不同树的共有概念连接起来。
-        user_id 给定则限定该用户范围。
-        """
-        origins = origin_filter or ["user_click", "co_occurrence", "domain_graph"]
+        """Global graph, restricted to the requested user's sessions when provided."""
         async with session_scope() as s:
-            # 限定 session 范围
-            sess_filter = []
-            if user_id:
-                sess_filter.append(
-                    select(QASession.session_id).where(QASession.user_id == user_id)
-                )
-            # 节点：范围内所有 edge 涉及的 concept_id
-            edge_q = select(ConceptEdge).where(ConceptEdge.origin.in_(origins))
-            if user_id:
-                edge_q = edge_q.where(
-                    ConceptEdge.session_id.in_(select(QASession.session_id).where(QASession.user_id == user_id))
-                )
-            edges = [{
-                "edge_id": e.edge_id, "source_id": e.source_id, "target_id": e.target_id,
-                "relation_type": e.relation_type, "origin": e.origin,
-                "session_id": str(e.session_id),
-            } for e in (await s.execute(edge_q)).scalars().all()]
-            # 节点去重
-            node_ids = set()
-            for e in edges:
-                node_ids.add(e["source_id"])
-                node_ids.add(e["target_id"])
-            nodes = []
-            if node_ids:
-                rows = (
-                    await s.execute(select(ConceptNode).where(ConceptNode.concept_id.in_(node_ids)))
-                ).scalars().all()
-                nodes = [{
-                    "concept_id": n.concept_id, "canonical_name": n.canonical_name,
-                    "aliases": n.aliases, "domain_tag": n.domain_tag,
-                    "source": n.source,
-                    "explore_count": n.explore_count,
-                    "drill_down_count": n.drill_down_count,
-                    "visit_count": n.visit_count,
-                    "understood": n.understood,
-                    "color_tier": _color_tier(n.explore_count),
-                    "dominant_signal": "drill" if n.drill_down_count >= n.visit_count else "visit",
-                } for n in rows]
-            by_origin = {o: [e for e in edges if e["origin"] == o] for o in
-                         ["user_click", "co_occurrence", "domain_graph"]}
-            return {
-                "user_id": user_id, "nodes": nodes, "edges": edges,
-                "views": by_origin, "scope": "global",
-            }
+            graph = await global_graph(s, user_id, origin_filter)
+        for node in graph["nodes"]:
+            node["color_tier"] = _color_tier(node["explore_count"])
+            node["dominant_signal"] = "drill" if node["drill_down_count"] >= node["visit_count"] else "visit"
+        return {"scope": "global", "user_id": user_id, **graph}
 
     async def get_concept_history(self, concept_id: str, limit: int = 5) -> dict:
         """需求五"差异化引导"：查概念历史语境（哪些 QAStep 提过），
@@ -216,18 +138,20 @@ class ConceptService:
             from sqlalchemy import text
             from app.db import is_sqlite
             if is_sqlite():
-                # sqlite 无 @>：python 端过滤
-                rows_all = (
+                # Only array elements have integer keys in json_each. Ignore
+                # legacy scalars and objects, and avoid loading every answer.
+                rows = (
                     await s.execute(
                         text(
-                            "SELECT qa_id, question, session_id, created_at, extracted_concept_ids FROM qa_step "
-                            "ORDER BY created_at DESC"
-                        )
+                            "SELECT qa_id, question, session_id, created_at FROM qa_step AS q "
+                            "WHERE EXISTS (SELECT 1 FROM json_each("
+                            "CASE WHEN json_valid(q.extracted_concept_ids) "
+                            "THEN q.extracted_concept_ids ELSE '[]' END) AS term "
+                            "WHERE typeof(term.key) = 'integer' AND term.value = :cid) "
+                            "ORDER BY created_at DESC LIMIT :lim"
+                        ).bindparams(cid=str(concept_id), lim=limit)
                     )
                 ).all()
-                import json as _j2
-                rows = [r for r in rows_all
-                        if str(concept_id) in (_j2.loads(r[4]) if isinstance(r[4], str) else (r[4] or []))][:limit]
             else:
                 rows = (
                     await s.execute(
@@ -247,50 +171,10 @@ class ConceptService:
                              for r in rows],
             }
 
-    async def extend_domain_graph(self, session_id: str, hops: int = 1) -> dict:
-        """状态三：以已探索概念为种子，LLM 关联扩展 1-2 跳（不依赖预置领域表）。
-
-        返回 {concept_id, canonical_name, related:[{name, reason}], is_explored:bool}
-        灰色未探索概念可被前端点击触发新问题（状态三作导航入口）。
-        """
-        async with session_scope() as s:
-            node_ids_q = (
-                select(func.distinct(ConceptEdge.target_id)).where(ConceptEdge.session_id == session_id)
-                .union(select(func.distinct(ConceptEdge.source_id)).where(ConceptEdge.session_id == session_id))
-            )
-            node_ids = [r[0] for r in (await s.execute(node_ids_q)).all()]
-            if not node_ids:
-                return {"session_id": session_id, "seeds": [], "extensions": []}
-            seeds = (
-                await s.execute(select(ConceptNode).where(ConceptNode.concept_id.in_(node_ids)))
-            ).scalars().all()
-        seed_names = [n.canonical_name for n in seeds]
-        # LLM 关联扩展
-        from app.inference.backend import default_backend
-        backend = default_backend()
-        if not hasattr(backend, "complete_text"):
-            return {"session_id": session_id, "seeds": seed_names, "extensions": [],
-                    "note": "LLM 不可用，无法扩展"}
-        system = (
-            "你是知识图谱扩展助手。给定种子概念，列出每个概念的 2-3 个紧密关联概念，"
-            "用 JSON 数组返回，每项 {seed, related:[{name, reason}]}。"
-            "name 用概念规范名(2-6字)，reason 用一句话说明关联。只输出 JSON。"
-        )
-        user = f"种子概念：{', '.join(seed_names[:12])}\n扩展 {hops} 跳。"
-        try:
-            import json as _json, re
-            raw = await backend.complete_text(system, user, timeout=30.0)
-            m = re.search(r"\[[\s\S]*\]", raw)
-            ext = _json.loads(m.group(0)) if m else []
-        except Exception as e:
-            return {"session_id": session_id, "seeds": seed_names, "extensions": [],
-                    "error": str(e)}
-        # 标记每个 related 概念是否已探索
-        explored_set = set(seed_names)
-        for item in ext:
-            for r in item.get("related", []):
-                r["is_explored"] = r["name"] in explored_set
-        return {"session_id": session_id, "seeds": seed_names, "extensions": ext}
+    async def extend_domain_graph(self, session_id: str, hops: int = 1,
+                                  seed_id: Optional[str] = None) -> dict:
+        """Explicit model call after the graph read has released its DB session."""
+        return await suggest(await self.get_graph(session_id), hops, seed_id)
 
     # —— increment_explore ——
     async def increment_explore(self, concept_id: str, kind: str = "drill") -> dict:

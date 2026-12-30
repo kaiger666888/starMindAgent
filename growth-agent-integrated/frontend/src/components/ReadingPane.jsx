@@ -4,6 +4,9 @@ import { useStore, updateLayer, clearInflight, setLastViewed, guardAction, goBac
 import { renderMarkdown } from './markdownRenderer.jsx'
 import ReaderControls from './ReaderControls'
 import AskDialog from './AskDialog'
+import { focusFor } from './graph/project'
+import { includeLayer, EMPTY } from './graph/model'
+import { askChild, subscribeChild } from '../store/followUp'
 
 // 阅读主区：当前层的回答正文 + 内联概念 + 层摘要 + 正文选中创建概念
 // 签名元素：层标签左侧的"生长茎"——depth 越深茎越长，跨层连续生长感
@@ -254,30 +257,6 @@ function ReadingLayer({ layer, depth, inflight, canBack, canForward, historyIdx,
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layer.qa_id, layer.loading, layer.answer])
 
-  // 子层 SSE 订阅（onDrill / onAsk 共用：drilldown -> pushLayer -> subscribe）
-  function subscribeChild(childQaId) {
-    api.subscribeStream(childQaId, {
-      answer_delta: (ev) => {
-        const cur = findNode(childQaId)
-        updateLayer(childQaId, { answer: (cur?.answer || '') + ev.text })
-      },
-      status: (ev) => updateLayer(childQaId, { status: ev.status }),
-      concepts: (ev) => updateLayer(childQaId, { concepts: ev.concepts }),
-      concept_candidates: (ev) => {
-        const cur = findNode(childQaId)
-        const prev = cur?.candidates || []
-        updateLayer(childQaId, { candidates: [...prev, ...ev.concepts] })
-      },
-      search_sources: (ev) => updateLayer(childQaId, { searchSources: ev.sources }),
-      layer_summary: (ev) => updateLayer(childQaId, { layer_summary: ev.layer_summary }),
-      done: () => { updateLayer(childQaId, { loading: false }); clearInflight() },
-      error: (ev) => {
-        updateLayer(childQaId, { loading: false, error: ev.message || '生成失败' })
-        clearInflight()
-      },
-    })
-  }
-
   // 重问：改问题后 in-place 重新生成本层（生成出错/不满意时用）。
   // 成功路径：后端改库 -> 本地重置现场 -> 重订阅 stream 收新流。
   // 问题没改（原样重试）时跳过后端调用，直接重订阅——run() 开头
@@ -308,19 +287,10 @@ function ReadingLayer({ layer, depth, inflight, canBack, canForward, historyIdx,
     setAsking(true)
     const selection = askAnchor?.kind === 'selection' ? askAnchor.text : null
     try {
-      const child = await api.drillDown(layer.qa_id, `local_ask_${Date.now()}`, question, 'ask', selection)
-      const { pushLayer } = await import('../store/qaStore')
-      pushLayer({
-        qa_id: child.qa_id, question: child.question || question, answer: '',
-        status: 'generating', concepts: [], layer_summary: '', loading: true,
-        context: child.context || null,
-        origin: 'ask',          // 提问层：树上显示原始问题 + 问章
-      })
-      subscribeChild(child.qa_id)
+      await askChild(layer.qa_id, question, { selection })
       setAskAnchor(null)  // 成功后关对话框
     } catch (err) {
       console.error('[onAskSubmit] 提问失败:', err)
-      clearInflight()
     } finally {
       setAsking(false)
     }
@@ -763,7 +733,7 @@ function InlineAnswer({ answer, concepts, layer, inflight }) {
 function ConceptInline({ concept, inflight, layer, inline }) {
   const [showTip, setShowTip] = useState(false)
   const [drilling, setDrilling] = useState(false)
-  const understood = concept.understood || (concept.explore_count >= 2)
+  const understood = !!concept.understood
   const tier = tierForCount(concept.explore_count || 0)
   const name = concept.canonical_name || concept.name
   // 候选/种子词:本地临时高亮,无 concept_id,下钻走"标为概念"链路
@@ -779,14 +749,15 @@ function ConceptInline({ concept, inflight, layer, inline }) {
       // 候选无 concept_id:走 local_* 链路(后端 _is_uuid 守卫跳过历史查询,
       // 子层抽取归一化后建真节点),与"标为概念下钻"一致
       const conceptId = concept.concept_id || `local_${Date.now()}`
-      const child = await api.drillDown(layer.qa_id, conceptId, name)
+      const anchor = layer.sourceConceptId || focusFor(layer, includeLayer(EMPTY,layer.concepts))
+      const child = await api.drillDown(layer.qa_id, conceptId, name, undefined, undefined, anchor)
       const { pushLayer } = await import('../store/qaStore')
       pushLayer({
         qa_id: child.qa_id, question: child.question || name, answer: '',
         status: 'generating', concepts: [], layer_summary: '', loading: true,
         context: child.context || null,
         origin: 'concept',      // 概念层：树上只显示概念名
-        displayLabel: name,
+        displayLabel: name, sourceConceptId: concept.concept_id,
       })
       if (concept.concept_id) api.incrementExplore(concept.concept_id)
       api.subscribeStream(child.qa_id, {

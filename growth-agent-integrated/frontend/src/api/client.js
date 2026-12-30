@@ -31,11 +31,15 @@ export function subscribeStream(qaId, handlers) {
 
 // 出口1：点击概念下钻（mode="ask" = 针对性提问，问题原样作子层，不走概念包装）
 // selection：就选段提问时用户选中的原文（推理语境注入，不落库）
-export async function drillDown(parentQaId, conceptId, question, mode, selection) {
+export async function drillDown(parentQaId, conceptId, question, mode, selection, fromConceptId) {
   const res = await fetch(`${BASE}/qa/${parentQaId}/drilldown`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ concept_id: conceptId, question, mode, selection }),
+    // Only the creation acknowledgement has a deadline. The stream has its
+    // own lifetime and must never be restarted automatically after a timeout.
+    signal: mode === 'ask' ? AbortSignal.timeout?.(45000) : undefined,
+    body: JSON.stringify({ concept_id: conceptId, question, mode, selection,
+      from_concept_id: fromConceptId && fromConceptId !== conceptId ? fromConceptId : undefined }),
   })
   if (!res.ok) throw new Error(`drilldown failed: ${res.status}`)
   return res.json()
@@ -64,12 +68,15 @@ export async function reask(qaId, question) {
 }
 
 // concept 服务
-export async function getGraph(sessionId, originFilter) {
+export const GRAPH_READ_MS = 20000
+
+export async function getGraph(sessionId, originFilter, signal = AbortSignal.timeout?.(GRAPH_READ_MS)) {
   const res = await fetch(`${BASE}/concept/graph`, {
-    method: 'POST',
+    method: 'POST', signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session_id: sessionId, origin_filter: originFilter }),
   })
+  if (!res.ok) throw new Error('graph failed: ' + res.status)
   return res.json()
 }
 
@@ -89,34 +96,38 @@ export async function setUnderstood(conceptId, understood) {
   return res.json()
 }
 
-export async function mergeConcepts(idA, idB) {
-  const res = await fetch(`${BASE}/concept/merge`, {
-    method: 'POST',
+// PUT is the session display contract. Never fall back to a global POST when
+// an older backend does not support it.
+export async function changeGraphGroup(sid, pair, undo = false) {
+  if (!sid) throw new Error('缺少会话')
+  const action = undo ? 'undo' : 'merge'
+  const res = await fetch(BASE + '/concept/' + action + '?session_id=' + encodeURIComponent(sid), {
+    method: 'PUT',
+    signal: AbortSignal.timeout?.(20000),
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id_a: idA, id_b: idB }),
+    body: JSON.stringify(undo ? { merge_id: pair.merge_id } : { id_a: pair.survivor_id, id_b: pair.absorbed_id }),
   })
-  return res.json()
-}
-
-export async function undoMerge(mergeId) {
-  const res = await fetch(`${BASE}/concept/undo`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ merge_id: mergeId }),
-  })
-  return res.json()
+  if (!res.ok) throw new Error('无法整理本会话的概念图')
+  const data = await res.json()
+  if (undo ? !data.ok || (data.merge_id && data.merge_id !== pair.merge_id)
+    : !data.merge_id || data.survivor_id !== pair.survivor_id || data.absorbed_id !== pair.absorbed_id) {
+    throw new Error('未能确认整理结果')
+  }
+  return data
 }
 
 // —— 概念图增强 ——
-export async function getGlobalGraph(userId) {
-  const url = userId ? `${BASE}/concept/global?user_id=${userId}` : `${BASE}/concept/global`
-  const res = await fetch(url)
+export async function getGlobalGraph(userId, signal) {
+  const url = userId ? `${BASE}/concept/global?user_id=${encodeURIComponent(userId)}` : `${BASE}/concept/global`
+  const res = await fetch(url, { signal })
   if (!res.ok) throw new Error(`global graph failed: ${res.status}`)
   return res.json()
 }
 
-export async function extendDomainGraph(sessionId, hops = 1) {
-  const res = await fetch(`${BASE}/concept/extend?session_id=${sessionId}&hops=${hops}`, { method: 'POST' })
+export async function extendDomainGraph(sessionId, hops = 1, seedId) {
+  const query = new URLSearchParams({ session_id:sessionId, hops })
+  if (seedId) query.set('seed_id', seedId)
+  const res = await fetch(`${BASE}/concept/extend?${query}`, { method: 'POST', signal: AbortSignal.timeout?.(45000) })
   if (!res.ok) throw new Error(`extend graph failed: ${res.status}`)
   return res.json()
 }
@@ -186,25 +197,32 @@ export async function deleteSession(sessionId) {
 // 合并成 { session_id, steps, conceptsById } 供 store 重建探索树。
 // steps 只含 extracted_concept_ids,概念名/别名/explore_count 需从 graph 补全。
 export async function resumeSession(sessionId) {
-  const [detail, graph] = await Promise.all([
+  const [detail, response] = await Promise.all([
     getSessionDetail(sessionId),
-    getGraph(sessionId).catch(() => ({ nodes: [], edges: [] })),
+    getGraph(sessionId).catch(() => null),
   ])
-  const conceptsById = {}
-  for (const n of (graph.nodes || [])) {
+  if (detail.session_id !== sessionId) throw new Error('会话信息不匹配')
+  const belongs = !response?.session_id || response.session_id === sessionId
+  // Older responses may only include names. Wait for a complete graph to draw.
+  const valid = belongs && Array.isArray(response?.nodes)
+  const graph = valid && Array.isArray(response.edges) ? response : null
+  const conceptsById = Object.create(null)
+  const nodes = valid ? response.nodes : []
+  for (const n of nodes) {
     conceptsById[n.concept_id] = {
       concept_id: n.concept_id,
       name: n.canonical_name,
       canonical_name: n.canonical_name,
       aliases: n.aliases || [],
       explore_count: n.explore_count || 0,
-      understood: (n.explore_count || 0) >= 2,
+      understood: !!n.understood,
     }
   }
   return {
     session_id: detail.session_id,
     steps: detail.steps || [],
     conceptsById,
+    graph,
   }
 }
 
@@ -450,9 +468,9 @@ export async function generateRouteCards(projectId, levelIndex = null) {
 }
 
 // 概念图路线视图（404 → null，照 getProjectRoute 风格：路线未生成是合法态）。
-export async function getProjectRouteGraph(projectId, level = null) {
+export async function getProjectRouteGraph(projectId, level = null, signal) {
   const qs = level != null ? `?level=${level}` : ''
-  const res = await fetch(`${BASE}/learning/projects/${projectId}/route/graph${qs}`)
+  const res = await fetch(`${BASE}/learning/projects/${projectId}/route/graph${qs}`, { signal })
   if (res.status === 404) return null
   if (!res.ok) throw new Error(`get route graph failed: ${res.status}`)
   return res.json()

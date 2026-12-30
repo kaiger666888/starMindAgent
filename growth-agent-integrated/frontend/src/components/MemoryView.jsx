@@ -315,8 +315,8 @@ function SessionItem({ sess, idx, expanded, onToggle, onDeleted }) {
     setResumeErr(null)
     try {
       const { restoreSession } = await import('../store/qaStore')
-      const { session_id, steps, conceptsById } = await api.resumeSession(sess.session_id)
-      const ok = restoreSession(session_id, steps, conceptsById)
+      const { session_id, steps, conceptsById, graph } = await api.resumeSession(sess.session_id)
+      const ok = restoreSession(session_id, steps, conceptsById, graph)
       if (!ok) throw new Error('该会话无可恢复的步骤')
       window.dispatchEvent(new CustomEvent('starmind:resumeSession'))
     } catch (e) {
@@ -444,7 +444,11 @@ function ImportedDetail({ detail, resuming, resumeErr, onResume, onExport, expor
   const charCount = (root.answer || '').length
   // 已抽取的概念数:所有层 extracted_concept_ids 去重
   const conceptIds = new Set()
-  for (const st of steps) for (const id of (st.extracted_concept_ids || [])) conceptIds.add(id)
+  for (const st of steps) {
+    if (Array.isArray(st.extracted_concept_ids)) {
+      for (const id of st.extracted_concept_ids) conceptIds.add(id)
+    }
+  }
   // 折叠全文,只显前 300 字摘要
   const [showFull, setShowFull] = useState(false)
   const fullText = root.answer || ''

@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import TreeView from './components/TreeView'
 import ConceptGraph from './components/ConceptGraph'
+import { Icon } from './components/graph/Icon'
 import ReadingPane from './components/ReadingPane'
 import MemoryView from './components/MemoryView'
 import ReviewView from './components/ReviewView'
@@ -9,9 +10,34 @@ import { useStore } from './store/qaStore'
 import { loadPrefs, zoneStyle } from './bindding'
 
 export default function App() {
-  const tree = useStore((s) => s.tree)
   const inflight = useStore((s) => s.inflight)
   const [view, setView] = useState('explore') // explore | memory | review
+  const [mapOpen, setMapOpen] = useState(false)
+  const drawer = useRef(null)
+  const mapToggle = useRef(null)
+
+  useEffect(() => {
+    const small = window.matchMedia('(max-width: 1020px)')
+    const showRoute = () => { if (small.matches) setMapOpen(true) }
+    const resize = () => setMapOpen(false)
+    small.addEventListener('change',resize)
+    window.addEventListener('starmind:routeGraphView',showRoute)
+    return () => {
+      small.removeEventListener('change',resize)
+      window.removeEventListener('starmind:routeGraphView',showRoute)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (view !== 'explore') setMapOpen(false)
+    else if (mapOpen) drawer.current?.focus({preventScroll:true})
+  }, [view,mapOpen])
+
+  function dismissMap() {
+    setMapOpen(false)
+    mapToggle.current?.focus()
+  }
+
   // 装帧：分区字体/字号/纸色（容器级 CSS 变量遮蔽，组件零改动）
   const [bindding, setBindding] = useState(() => loadPrefs())
 
@@ -34,7 +60,7 @@ export default function App() {
 
   return (
     <div style={styles.app}>
-      <header style={styles.header}>
+      <header className="app-header" style={styles.header}>
         <div style={styles.brand}>
           <h1 style={styles.title}>伴你成长</h1>
           <span style={styles.subtitle}>概念探索 · 学习手账</span>
@@ -65,20 +91,27 @@ export default function App() {
               复习
             </button>
           </nav>
+          {view === 'explore' && <button className="map-toggle" ref={mapToggle}
+            aria-expanded={mapOpen} aria-controls="map-pane" onClick={() => setMapOpen(!mapOpen)}>
+            <Icon name={mapOpen ? 'close' : 'map'} />{mapOpen ? '收起' : '图谱'}
+          </button>}
           <SettingsPanel prefs={bindding} onChange={setBindding} />
         </div>
       </header>
-      <div style={styles.body}>
+      <div className="app-body" style={styles.body}>
         {view === 'explore' ? (
           <>
-            <div data-zone="tree" style={{ ...styles.treeZone, ...zoneStyle('tree', bindding.tree) }}>
+            <div data-zone="tree" inert={mapOpen ? '' : undefined} style={{ ...styles.treeZone, ...zoneStyle('tree', bindding.tree) }}>
               <TreeView />
             </div>
-            <main data-zone="reading" style={{ ...styles.main, ...zoneStyle('reading', bindding.reading) }}>
+            <main data-zone="reading" inert={mapOpen ? '' : undefined} style={{ ...styles.main, ...zoneStyle('reading', bindding.reading) }}>
               <ReadingPane />
             </main>
-            <aside data-zone="graph" style={{ ...styles.graphAside, ...zoneStyle('graph', bindding.graph) }}>
-              <ConceptGraph />
+            {mapOpen && <button className="map-shade" tabIndex={-1} aria-label="收起图谱" onClick={dismissMap} />}
+            <aside data-zone="graph" id="map-pane" tabIndex={-1} ref={drawer}
+              className={mapOpen ? 'map-open' : ''} aria-label="概念图谱"
+              style={{ ...styles.graphAside, ...zoneStyle('graph', bindding.graph) }}>
+              <ConceptGraph dismiss={mapOpen ? dismissMap : null} />
             </aside>
           </>
         ) : view === 'memory' ? (

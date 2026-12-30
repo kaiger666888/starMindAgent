@@ -5,11 +5,23 @@
 """
 from __future__ import annotations
 import logging
-from sqlalchemy import select
-from app.db import session_scope
+from sqlalchemy import func, select
+from app.db import is_sqlite, session_scope
 from app.models.tables import ConceptNode, ConceptEdge, AuditLog
 
 log = logging.getLogger(__name__)
+
+
+def audit_entry(**fields) -> AuditLog:
+    """SQLite BIGINT primary keys are not rowid aliases in existing databases.
+
+    Compute the next value *inside* the write statement. SQLite serializes
+    writers, so a concurrent insert can't intervene between the max and insert.
+    PostgreSQL keeps using its regular BIGSERIAL sequence.
+    """
+    if is_sqlite():
+        fields["log_id"] = select(func.coalesce(func.max(AuditLog.log_id), 0) + 1).scalar_subquery()
+    return AuditLog(**fields)
 
 
 async def replay_undo(merge_id: str) -> dict:
@@ -26,6 +38,8 @@ async def replay_undo(merge_id: str) -> dict:
             raise ValueError(f"merge {merge_id} not found, cannot undo")
 
         snap = merge_log.payload or {}
+        if "survivor_id" not in snap or "absorbed_id" not in snap:
+            raise ValueError("This action is not a global concept merge")
         survivor_id = snap["survivor_id"]
         absorbed_id = snap["absorbed_id"]
 

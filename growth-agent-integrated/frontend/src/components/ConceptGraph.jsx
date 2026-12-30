@@ -1,433 +1,270 @@
-import React, { useEffect, useRef, useState } from 'react'
-import cytoscape from 'cytoscape'
-import { useStore } from '../store/qaStore'
-import * as api from '../api/client'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { getCurrentLayer, getState, useStore } from '../store/qaStore'
+import { useOrganizer, OverviewNote } from './graph/Organizer'
+import { useGraph, useSuggestions } from './graph/useGraph'
+import { EMPTY } from './graph/model'
+import { project } from './graph/project'
+import { searchIndex, findHits, advance, reveal } from './graph/search'
+import { SearchBar } from './graph/SearchBar'
+import { Sources, RouteBar, RouteNote } from './graph/Sources'
+import { ViewTools } from './graph/ViewTools'
+import { TopicList, Connections } from './graph/TopicList'
+import { Ideas, IdeaNotice } from './graph/Ideas'
+import { GraphNote, Evidence } from './graph/GraphNote'
+import { mentionsFor, directPeers } from './graph/evidence'
+import { GraphCanvas } from './graph/GraphCanvas'
+import { Icon } from './graph/Icon'
+import './graph/graph.css'
 
-// 三状态视图（需求四节）：一 ⊂ 二 ⊂ 三
-const VIEWS = [
-  { key: 'user_click', label: '状态一·主动探索', desc: '点击下钻的概念间联系' },
-  { key: 'co_occurrence', label: '状态二·共现', desc: '答案/问题中同现的概念联系' },
-  { key: 'domain_graph', label: '状态三·领域扩展', desc: '已探索概念为种子，向外扩展1-2跳（导航入口）' },
-]
+const nameOf = n => n?.canonical_name
 
-// 节点热度对数四档着色（需求四节：1/2/4/8）——实际颜色值（cytoscape canvas 不读 CSS 变量）
-const TIER_FILL = {
-  gray: '#9ca3af',      // 未探索
-  green: '#22c55e',     // 探索1次
-  red_1: '#fca5a5',     // 2次（浅红，反复回访=重要）
-  red_2: '#f87171',     // 4次
-  red_3: '#ef4444',     // 8次
-  red_4: '#b91c1c',     // >8（深红，反复下钻=复杂）
-}
-function tierForCount(c) {
-  if (c <= 0) return 'gray'
-  if (c === 1) return 'green'
-  if (c < 2) return 'red_1'
-  if (c < 4) return 'red_2'
-  if (c < 8) return 'red_3'
-  return 'red_4'
-}
+export default function ConceptGraph({ dismiss }) {
+  const section = useRef(null)
+  const actions = useRef(null)
+  const escapeAction = useRef(null)
+  const searchButton = useRef(null)
+  const evidenceButton = useRef(null)
+  const [filter,setFilter] = useState('')
+  const [scope, setScope] = useState('session')
+  const [overview, setOverview] = useState(false)
+  const [panel, setPanel] = useState('')
+  const [query, setQuery] = useState('')
+  const [offset, setOffset] = useState(0)
+  function setSearch(value) {
+    setQuery(value)
+    setOffset(0)
+  }
+  const [picked, setPicked] = useState(null)
+  const [ideaStart,setIdeaStart] = useState(null)
+  const [manual, setManual] = useState(null)
+  const source = useGraph(scope)
+  const { graph, sid, qaId, route, refreshingLayer } = source
+  // Drafts live for this one reading layer. Never persist private text to disk.
+  const drafts = useMemo(() => new Map(), [sid,qaId])
+  const organizer = useOrganizer(source, overview && !route && scope === 'session' && !!sid && !source.error)
+  const suggestions = useSuggestions(sid, graph)
+  const layer = getCurrentLayer()
+  const full = overview || !!route
+  const extra = full || suggestions.hidden ? EMPTY : suggestions.graph
+  const origin = route ? '' : filter
+  const present = useMemo(() => new Set([...graph.edges, ...extra.edges].map(e => e.origin)),[graph,extra])
+  const basis = useMemo(() => project(graph,layer,{ full, manual, extra, origin, route, refreshingLayer }),
+    [graph, layer, full, manual, extra, origin, route, refreshingLayer])
+  const index = useMemo(() => searchIndex(basis.all.nodes), [basis.all.nodes])
+  const hits = useMemo(() => findHits(index,query), [index,query])
+  const cursor = advance(offset,hits.length,0)
+  const hit = hits[cursor]
+  const locate = hit?.concept_id
+  const selected = locate || picked
+  const revealId = locate || (picked && extra.nodes.some(n => n.concept_id === picked) ? picked : null)
+  const scene = useMemo(() => reveal(basis,layer,revealId), [basis,layer,revealId])
+  const current = scene.nodes.find(n => n.concept_id === scene.focus)
+  const detail = scene.nodes.find(n => n.concept_id === selected)
+  const peers = useMemo(() => full && !route ? directPeers(scene,detail) : [],
+    [full,route,scene,detail])
+  const history = useStore(s => s.history)
+  const mentions = useMemo(() => {
+    const { tree, currentPath } = getState()
+    return full ? [] : mentionsFor(detail,tree,currentPath,history)
+  }, [full,detail,qaId,history])
+  const remaining = scene.remaining ? graph.nodes.filter(n => !scene.nodes.includes(n)) : []
+  const activeIdeas = scene.nodes.some(n => n.suggestion)
 
-export default function ConceptGraph() {
-  const cyRef = useRef(null)
-  const containerRef = useRef(null)
-  const currentPath = useStore((s) => s.currentPath)
-  const activeSid = useStore((s) => s.activeSessionId)
-  const [view, setView] = useState('user_click')  // 当前状态视图
-  const [scope, setScope] = useState('session')    // session | global
-  const [extensions, setExtensions] = useState(null)
-  const [loadingExt, setLoadingExt] = useState(false)
-  const [search, setSearch] = useState('')         // 概念搜索（需求六"检索已有概念"）
-  const [selectedForMerge, setSelectedForMerge] = useState([])  // 手动合并多选（需求六）
-  const [routeData, setRouteData] = useState(null) // P6 路线视图（null=普通模式）
-
-  // P6 路线 overlay：ProjectRoutePanel「图」按钮派发 starmind:routeGraphView 进入
-  useEffect(() => {
-    function onRouteView(e) {
-      const { project_id, level_index } = e.detail || {}
-      if (!project_id) return
-      api.getProjectRouteGraph(project_id, level_index ?? null).then((g) => {
-        if (g) setRouteData(g)
-      }).catch((err) => console.error('[ConceptGraph] 路线视图拉取失败:', err))
-    }
-    window.addEventListener('starmind:routeGraphView', onRouteView)
-    return () => window.removeEventListener('starmind:routeGraphView', onRouteView)
-  }, [])
-
-  // 概念搜索：命中后高亮+居中（需求六"检索已有概念"）
-  function onSearch(q) {
-    setSearch(q)
-    if (!cyRef.current || !q.trim()) {
-      cyRef.current?.elements().removeClass('dimmed')
-      return
-    }
-    const query = q.toLowerCase().trim()
-    cyRef.current.elements().removeClass('dimmed')
-    cyRef.current.nodes().filter((n) => {
-      const label = (n.data('label') || '').toLowerCase()
-      const aliases = n.data('aliases') || []
-      return !label.includes(query) && !aliases.some((a) => a.toLowerCase().includes(query))
-    }).addClass('dimmed')
-    // 命中节点居中
-    const hits = cyRef.current.nodes().filter((n) => {
-      const label = (n.data('label') || '').toLowerCase()
-      const aliases = n.data('aliases') || []
-      return label.includes(query) || aliases.some((a) => a.toLowerCase().includes(query))
-    })
-    if (hits.length) {
-      cyRef.current.animate({ center: { eles: hits.first(), zoom: 1.2 } }, { duration: 300 })
-      hits.first().select()
-    }
+  function showEvidence(event) {
+    if (panel === 'evidence') return closeEvidence()
+    evidenceButton.current = event.currentTarget
+    setPanel('evidence')
   }
 
-  // 手动合并（需求六"手动合并概念"）：两概念合并为同一节点，走后端 audit log
-  async function onMerge() {
-    if (selectedForMerge.length !== 2) return
-    const [a, b] = selectedForMerge
-    if (!window.confirm(`合并这两个概念？合并 b 入 a，可通过 audit log 撤销。`)) return
-    try {
-      await api.mergeConcepts(a, b)
-      setSelectedForMerge([])
-      cyRef.current?.nodes().removeClass('merge-candidate')
-      await loadGraph()
-    } catch (e) {
-      alert(`合并失败: ${e.message}`)
-    }
+  function locatePeer(peer) {
+    // Reuse the reversible search camera and distinguish identical names by ID.
+    const name = peer.canonical_name
+    const slot = findHits(index,name).findIndex(n => n.concept_id === peer.concept_id)
+    if (slot < 0) return
+    setPicked(null)
+    setQuery(name)
+    setOffset(slot)
+    setPanel('search')
   }
 
-  function clearMergeSelection() {
-    setSelectedForMerge([])
-    cyRef.current?.nodes().removeClass('merge-candidate')
+  function closeEvidence() {
+    setPanel(query ? 'search' : '')
+    requestAnimationFrame(() => evidenceButton.current?.focus({ preventScroll: true }))
   }
 
-  // 图数据：session 用 getGraph，global 用 getGlobalGraph；P6 路线视图前置分支
-  async function loadGraph() {
-    if (!cyRef.current) return
-    if (routeData) {
-      renderRoute(cyRef.current, routeData)
-      return
+  function close() {
+    const root = section.current
+    const focused = document.activeElement
+    if (root?.contains(focused) && focused.closest('.graph-search, .graph-flyout, .graph-note')) {
+      const source = root.querySelector('button[aria-expanded=true]')
+      const searching = !!focused.closest('.graph-search')
+      requestAnimationFrame(() => {
+        const target = searching ? searchButton.current : source?.isConnected ? source : root.querySelector('.graph-cursor')
+        target?.focus({ preventScroll:true })
+      })
     }
-    let g
-    if (scope === 'global') {
-      const uid = localStorage.getItem('starMindAgent.uid') || 'default'
-      g = await api.getGlobalGraph(uid)
-    } else if (activeSid) {
-      g = await api.getGraph(activeSid)
-    } else {
-      return
-    }
-    render(cyRef.current, g, view)
-    // 切到状态三时加载扩展
-    if (view === 'domain_graph' && activeSid && !extensions) {
-      loadExtensions()
-    }
+    setPanel('')
+    setPicked(null)
+    setSearch('')
+    organizer.cancel()
   }
-
-  async function loadExtensions() {
-    if (!activeSid) return
-    setLoadingExt(true)
-    try {
-      const ext = await api.extendDomainGraph(activeSid, 1)
-      setExtensions(ext)
-      // 把扩展的灰色概念节点加到图上
-      if (cyRef.current && ext.extensions) {
-        const greyNodes = []
-        ext.extensions.forEach((item) => {
-          item.related?.forEach((r) => {
-            if (!r.is_explored && !cyRef.current.getElementById(`ext_${r.name}`).length) {
-              greyNodes.push({
-                data: {
-                  id: `ext_${r.name}`, label: r.name,
-                  explore_count: 0, is_extension: true,
-                  reason: r.reason,
-                },
-                style: { 'background-color': TIER_FILL.gray, 'border-style': 'dashed' },
-              })
-            }
-          })
-        })
-        cyRef.current.add(greyNodes)
-        cyRef.current.layout({ name: 'cose', animate: true }).run()
-      }
-    } finally {
-      setLoadingExt(false)
-    }
-  }
-
-  useEffect(() => { loadGraph() }, [activeSid, currentPath.length, view, scope, routeData])
 
   useEffect(() => {
-    if (!containerRef.current) return
-    const cy = cytoscape({
-      container: containerRef.current,
-      style: [
-        { selector: 'node', style: {
-          'label': 'data(label)', 'text-valign': 'center', 'text-halign': 'center',
-          'font-size': 12, 'color': '#1F2421', 'font-family': '"Source Serif 4", Georgia, serif',
-          'font-weight': 500, 'width': 46, 'height': 46,
-          'background-color': '#FAF8F3', 'border-width': 2, 'border-color': '#D9D2C5',
-          'text-wrap': 'wrap', 'text-max-width': 70,
-        }},
-        { selector: 'node[is_extension = "true"]', style: {
-          'border-style': 'dashed', 'border-width': 2, 'border-color': '#9A9388',
-          'font-style': 'italic', 'color': '#9A9388',
-        }},
-        { selector: 'edge', style: {
-          'line-color': '#D9D2C5', 'width': 1.2, 'curve-style': 'bezier',
-          'target-arrow-shape': 'triangle', 'target-arrow-color': '#D9D2C5',
-          'opacity': 0.55,
-        }},
-        { selector: 'node:selected', style: { 'border-width': 3, 'border-color': '#2B5F8A' } },
-        { selector: 'node.dimmed', style: { opacity: 0.15 } },
-        { selector: 'node.merge-candidate', style: { 'border-width': 3, 'border-color': '#B4544A', 'border-style': 'dashed' } },
-      ],
-      layout: { name: 'cose', animate: true, animateFilter: () => false,
-        nodeRepulsion: () => 8000, idealEdgeLength: () => 90 },
-    })
-    cy.on('tap', 'node', (evt) => {
-      const n = evt.target
-      const qaId = n.data('qa_id')
-      const isExt = n.data('is_extension')
-      // Shift+点击：手动合并多选（需求六"手动合并概念"）
-      if (evt.originalEvent.shiftKey) {
-        const id = n.id()
-        setSelectedForMerge((prev) => {
-          if (prev.includes(id)) {
-            n.removeClass('merge-candidate')
-            return prev.filter((x) => x !== id)
-          }
-          if (prev.length >= 2) return prev  // 只选2个
-          n.addClass('merge-candidate')
-          return [...prev, id]
-        })
-        return
-      }
-      if (isExt) {
-        // 状态三导航入口：点灰色未探索概念 → 以该概念名开新问题
-        const name = n.data('label')
-        if (window.confirm(`以「${name}」为新问题开启探索？`)) {
-          window.dispatchEvent(new CustomEvent('starmind:startFromConcept', { detail: name }))
-        }
-      } else if (qaId) {
-        api.drillDown(qaId, n.id(), n.data('label'))
-      }
-    })
-    cyRef.current = cy
-    return () => cy.destroy()
+    close()
+    setManual(null)
+    setFilter('')
+  }, [source.key, qaId, full])
+
+  useEffect(() => {
+    escapeAction.current = panel === 'evidence' ? closeEvidence :
+      panel || selected || organizer.active || !dismiss ? close : dismiss
+  })
+  useEffect(() => {
+    const escape = event => {
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return
+      if (section.current?.parentElement?.contains(event.target) || event.target === document.body) escapeAction.current?.()
+    }
+    window.addEventListener('keydown', escape)
+    return () => window.removeEventListener('keydown', escape)
   }, [])
 
-  function render(cy, g, currentView) {
-    cy.elements().remove()
-    // 状态包含关系：一 ⊂ 二 ⊂ 三
-    // 状态一：只 user_click 边；状态二：user_click + co_occurrence；状态三：全部 + 扩展
-    const viewOrder = ['user_click', 'co_occurrence', 'domain_graph']
-    const allowedOrigins = viewOrder.slice(0, viewOrder.indexOf(currentView) + 1)
-    const nodes = (g.nodes || []).map((n) => ({
-      data: {
-        id: n.concept_id, label: n.canonical_name,
-        explore_count: n.explore_count || 0,
-        understood: n.understood || false,
-        aliases: n.aliases || [],
-      },
-      style: {
-        'background-color': n.understood ? '#E8DCCD' : TIER_FILL[tierForCount(n.explore_count || 0)],
-        opacity: n.understood ? 0.5 : 1,
-        'border-color': n.understood ? '#8B5A3C' : '#D9D2C5',
-      },
-    }))
-    const edges = (g.edges || []).filter((e) => allowedOrigins.includes(e.origin)).map((e) => ({
-      data: { id: e.edge_id, source: e.source_id, target: e.target_id, origin: e.origin },
-    }))
-    cy.add([...nodes, ...edges])
-    cy.layout({ name: 'cose', animate: true }).run()
+  useEffect(() => {
+    if (panel === 'ideas' || panel === 'evidence') section.current?.querySelector('.graph-flyout h3')?.focus()
+  }, [panel])
+
+  function pick(id, shift) {
+    if ((shift || organizer.active) && organizer.enabled) {
+      setPanel('')
+      setSearch('')
+      setPicked(null)
+      organizer.pick(id)
+      return
+    }
+    setPanel('')
+    setSearch('')
+    setPicked(id)
   }
 
-  // P6 路线视图渲染（overlay 模式）：热色底色保留（R9），路线语义叠加描边——
-  // mastered 实心粗描边（沿用 understood 的 #8B5A3C 视觉家族）、route_touched 虚线描边、
-  // untouched 默认；L4 co_occurrence cross-links 点线红。既有三视图 render 主路径零改动。
-  function renderRoute(cy, g) {
-    cy.elements().remove()
-    const nodes = (g.nodes || []).map((n) => ({
-      data: {
-        id: n.concept_id, label: n.canonical_name,
-        explore_count: n.explore_count || 0,
-        understood: n.understood || false,
-        aliases: [],
-        route_state: n.route_state,
-        level_tags: n.level_tags || [],
-      },
-      style: (
-        n.route_state === 'mastered'
-          ? { 'border-width': 3, 'border-color': '#8B5A3C', 'border-style': 'solid' }
-          : n.route_state === 'route_touched'
-            ? { 'border-width': 2, 'border-color': '#8B5A3C', 'border-style': 'dashed' }
-            : {}
-      ),
-    }))
-    const edges = (g.edges || []).map((e) => ({
-      data: { id: e.edge_id, source: e.source_id, target: e.target_id, origin: e.origin },
-      style: e.origin === 'co_occurrence'
-        ? { 'line-style': 'dotted', 'line-color': '#B4544A', 'target-arrow-color': '#B4544A' }
-        : {},
-    }))
-    cy.add([...nodes, ...edges])
-    cy.layout({ name: 'cose', animate: true }).run()
+  function switchPanel(next) {
+    if (next === 'ideas') {
+      const seed = detail || current
+      setIdeaStart(seed?.suggestion ? seed.seed : seed?.concept_id)
+    }
+    organizer.cancel()
+    setPanel(old => old === next ? '' : next)
+    setSearch('')
+    setPicked(null)
   }
 
-  function exitRouteView() {
-    setRouteData(null)   // effect 依赖 routeData → 自动 loadGraph() 回常规视图
+  function explore(node) {
+    close()
+    setFilter('')
+    setManual(node?.concept_id || null)
+    if (node) setPicked(node.concept_id)
   }
 
-  const currentViewObj = VIEWS.find((v) => v.key === view)
-
-  return (
-    <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, position: 'relative' }}>
-      <div style={styles.toolbarTop}>
-        <div style={styles.viewSwitch}>
-          {VIEWS.map((v) => (
-            <button
-              key={v.key}
-              style={{ ...styles.viewBtn, ...(view === v.key ? styles.viewBtnActive : {}) }}
-              onClick={() => setView(v.key)}
-              title={v.desc}
-            >
-              {v.label}
-            </button>
-          ))}
+  function changeSource(next) {
+    close()
+    setFilter(next)
+  }
+  const exploring = !full && manual && manual === scene.focus
+  const controls = <Sources present={present} origin={origin} change={changeSource} compact={full} />
+  const title = full ? (scope === 'global' ? '我的全部会话' : '本会话') : layer?.question
+  return <section ref={section} className="concept-map" aria-label="概念图">
+    <header className="graph-top">
+      {route ? <RouteBar route={route} graph={graph} exit={source.exitRoute} /> : <>
+        {panel === 'search' ? <SearchBar value={query} setValue={setSearch} index={cursor}
+          count={hits.length} step={delta => setOffset(advance(cursor,hits.length,delta))}
+          close={close} /> : <div className="graph-actions">
+          <h2><Icon name="map" />{full ? '概念整图' : '本层关联'}</h2>
+          <button ref={searchButton} aria-label="搜索概念" title="搜索概念" onClick={() => switchPanel('search')}><Icon name="search" /></button>
+          {organizer.enabled && <button onClick={() => {
+            setPanel('')
+            setPicked(null)
+            if (organizer.active) organizer.cancel()
+            else organizer.start()
+          }} aria-pressed={organizer.active} disabled={source.loading || organizer.pending || graph.nodes.length < 2}>
+            <Icon name="swap" />整理
+          </button>}
+          {!full && sid && <button aria-label="联想建议" className={suggestions.graph.nodes.length ? 'has-ideas' : ''} aria-expanded={panel === 'ideas'}
+            onClick={() => switchPanel('ideas')}><Icon name="branch" />联想</button>}
+          <button aria-label={full ? '回到本层' : '看整图'} onClick={() => {
+            setScope('session')
+            setOverview(!overview)
+          }}><Icon name={full ? 'back' : 'expand'} />{full ? '本层' : '整图'}</button>
+          <button aria-label="图例说明" title="图例说明" aria-expanded={panel === 'help'}
+            onClick={() => switchPanel('help')}><Icon name="legend" /></button>
+        </div>}
+        <div className="graph-context">
+          {panel === 'search' ? <>
+            <b>{scope === 'global' ? '全局' : '本会话'}</b>
+            <span title={nameOf(hit)}>{nameOf(hit) || (query.trim() ? '试试名称的一部分或别名' : '输入名称或别名')}</span>
+            {hits.length > 1 && <small>回车切换</small>}
+          </> : full ? <div className="graph-scope">
+            <button disabled={!sid} aria-pressed={scope==='session'} onClick={() => setScope('session')}>本会话</button>
+            <button aria-pressed={scope==='global'} onClick={() => setScope('global')}>全局</button>
+          </div> : exploring ? <>
+            <b>查看关联</b><span title={nameOf(current)}>{nameOf(current)}</span>
+            <button onClick={() => explore(null)}><Icon name="back" />回到正读</button>
+          </> : <><b>正读</b><span title={title}>{title || '尚未开始'}</span></>}
+          {panel !== 'search' && !exploring && !!remaining.length && <button aria-label={'展开全部 ' + graph.nodes.length + ' 个概念'}
+            onClick={() => setOverview(true)}>全部 {graph.nodes.length}<Icon name="right" /></button>}
+          {panel !== 'search' && !exploring && (full ? <ViewTools actions={actions} />
+            : !remaining.length && <small>{graph.nodes.length} 个概念</small>)}
         </div>
-        <div style={styles.scopeSwitch}>
-          <button
-            style={{ ...styles.scopeBtn, ...(scope === 'session' ? styles.scopeBtnActive : {}) }}
-            onClick={() => setScope('session')}
-            disabled={!activeSid}
-          >本会话</button>
-          <button
-            style={{ ...styles.scopeBtn, ...(scope === 'global' ? styles.scopeBtnActive : {}) }}
-            onClick={() => setScope('global')}
-          >全局</button>
-        </div>
-      </div>
-      <div style={styles.toolbarBottom}>
-        <input
-          style={styles.search}
-          value={search}
-          onChange={(e) => onSearch(e.target.value)}
-          placeholder="搜索已探索概念…"
-        />
-        <div style={styles.legend}>
-          <span style={styles.legendItem}><i style={{ ...styles.dot, background: TIER_FILL.gray }} />未探索</span>
-          <span style={styles.legendItem}><i style={{ ...styles.dot, background: TIER_FILL.green }} />1次</span>
-          <span style={styles.legendItem}><i style={{ ...styles.dot, background: TIER_FILL.red_1 }} />回访</span>
-          <span style={styles.legendItem}><i style={{ ...styles.dot, background: TIER_FILL.red_3 }} />反复</span>
-          <span style={styles.legendItem}><i style={{ ...styles.dot, background: '#e5e7eb', opacity: 0.5 }} />已理解</span>
-          {routeData && (
-            <>
-              <span style={styles.legendItem}><i style={{ ...styles.dot, background: 'transparent', border: '2px solid #8B5A3C' }} />路线已掌握</span>
-              <span style={styles.legendItem}><i style={{ ...styles.dot, background: 'transparent', border: '2px dashed #8B5A3C' }} />路线触及</span>
-            </>
-          )}
-        </div>
-      </div>
-      <div style={styles.viewDesc}>
-        <span>{currentViewObj?.desc}</span>
-        <span style={styles.viewHint}>Shift+点击两节点可手动合并</span>
-      </div>
-      {selectedForMerge.length > 0 && (
-        <div style={styles.mergeBar}>
-          已选 {selectedForMerge.length}/2 个概念
-          {selectedForMerge.length === 2 && (
-            <button style={styles.mergeBtn} onClick={onMerge}>合并</button>
-          )}
-          <button style={styles.clearBtn} onClick={clearMergeSelection}>取消</button>
-        </div>
-      )}
-      {routeData && (
-        <div style={styles.routeBar}>
-          <span style={styles.routeBarLabel}>
-            路线视图{routeData.level_index ? ` · L${routeData.level_index}` : ' · 全路线'}
-          </span>
-          <span style={styles.routeSegments} title="层级进度（checkpoint）">
-            {(routeData.levels || []).map((l) => (
-              <i key={l.level_index}
-                 title={`L${l.level_index} ${l.status}（${l.checkpoint_score}/3）`}
-                 style={{ ...styles.routeSeg,
-                          background: l.status === 'passed' ? TIER_FILL.red_4
-                            : l.status === 'active' ? TIER_FILL.red_2 : '#E5E7EB' }} />
-            ))}
-          </span>
-          {routeData.filtered && (
-            <span style={styles.routeFiltered}>{routeData.total_before_cap} 节点已截断至 30</span>
-          )}
-          <button style={styles.routeExitBtn} onClick={exitRouteView}>退出路线视图</button>
-        </div>
-      )}
-      <div ref={containerRef} style={styles.canvas} />
-      {loadingExt && <div style={styles.loading}>正在扩展关联概念…</div>}
+      </>}
+    </header>
+    <div className={'graph-stage' + (full ? ' is-whole' : '')}>
+      <GraphCanvas defer={!full && source.defer} scene={scene} scopeKey={source.key} sessionKey={sid} actions={actions} selected={selected} locate={locate} onPick={pick} onClear={close} mergeIds={organizer.ids} />
+      {panel === 'evidence' && detail && (full
+        ? <Connections detail={detail} peers={peers} open={locatePeer} close={closeEvidence} />
+        : <Evidence scene={scene} node={detail} layer={layer} mentions={mentions}
+            close={closeEvidence} dismiss={dismiss} />)}
+      {panel === 'help' && <div className="graph-flyout" role="region" aria-label="图例">
+        <h3>怎么读这张图</h3>
+        <p>蓝心标记当前焦点，蓝圈标记你的选择。棕色勾表示已理解，次数只在详情中显示。</p>
+        <p>实线表示下钻记录，旧记录的起点可能由抽取顺序决定。短划线表示共现。线条不代表因果。点选图例只看一种联系，再点恢复。</p>
+        <p>项目里的长划线表示结构关系。点线和加号只表示模型建议。</p>
+        {full && <p>放大后显示名称。{organizer.enabled && '进入整理或按住 Shift 点选两项，确认后才会合并。'}</p>}
+        <p>Tab 进入画布，方向键移动，回车选择。Page Up 和 Page Down 按列表顺序切换。</p>
+        <button autoFocus onClick={close}>知道了</button>
+      </div>}
+      {panel === 'ideas' && <Ideas source={source} suggestions={suggestions} seed={ideaStart}
+        onPreview={node => {
+          suggestions.hide(false)
+          setFilter('')
+          pick(node.concept_id)
+        }}
+        onVisibility={hidden => {
+          suggestions.hide(hidden)
+          if (origin === 'suggestion') setFilter('')
+          close()
+        }} close={close} />}
+      {panel === 'more' && <TopicList nodes={remaining} open={explore} close={close} />}
+      {source.error ? <div className="graph-notice" role="alert">{source.error} <button onClick={source.retry}>重试</button></div>
+        : !scene.nodes.length && <div className="graph-empty" role="status">
+          <Icon name="map" /><h3>{source.loading || layer?.loading ? '正在整理关联…' : '还没有概念'}</h3>
+          <p>{layer ? '从正文选一个词，就能继续探索。' : '提问后，这里会显示概念间的联系。'}</p>
+        </div>}
+      {origin && !scene.edges.length && !source.error &&
+        <div className="graph-notice" role="status">当前范围没有这类联系。<button onClick={() => changeSource('')}>查看全部</button></div>}
+      {!full && !panel && !source.error && <IdeaNotice suggestions={suggestions}
+        outside={!selected && !activeIdeas && !!extra.nodes.length && !source.loading}
+        open={() => switchPanel('ideas')} />}
     </div>
-  )
-}
-
-const styles = {
-  toolbarTop: {
-    display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-    padding: '8px 12px 6px', borderBottom: '1px solid var(--rule-soft)', gap: 8, flexWrap: 'wrap',
-  },
-  toolbarBottom: {
-    display: 'flex', alignItems: 'center', gap: 12,
-    padding: '6px 12px 8px', borderBottom: '1px solid var(--rule-soft)', flexWrap: 'wrap',
-  },
-  viewSwitch: { display: 'flex', gap: 2, flexWrap: 'wrap' },
-  viewBtn: {
-    padding: '4px 10px', fontSize: 11, background: 'var(--paper)', color: 'var(--ink-soft)',
-    border: '1px solid var(--rule-soft)', borderRadius: 'var(--r-sm)', cursor: 'pointer',
-    fontFamily: 'var(--sans)', transition: 'all 0.15s',
-  },
-  viewBtnActive: { background: 'var(--active)', color: '#fff', borderColor: 'var(--active)' },
-  search: {
-    padding: '5px 10px', fontSize: 12, border: '1px solid var(--rule)', borderRadius: 'var(--r-sm)',
-    width: 160, fontFamily: 'var(--sans)', background: 'var(--paper)', color: 'var(--ink)', outline: 'none',
-  },
-  scopeSwitch: { display: 'flex', gap: 2, background: 'var(--paper-soft)', borderRadius: 'var(--r-sm)', padding: 2 },
-  scopeBtn: {
-    padding: '3px 10px', fontSize: 11, background: 'transparent', color: 'var(--ink-soft)',
-    border: 'none', borderRadius: 3, cursor: 'pointer', fontFamily: 'var(--mono)', transition: 'all 0.15s',
-  },
-  scopeBtnActive: { background: 'var(--paper)', color: 'var(--ink)', boxShadow: '0 1px 2px rgba(0,0,0,0.06)' },
-  viewDesc: {
-    display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8,
-    fontSize: 10.5, color: 'var(--ink-faint)', padding: '5px 12px 6px',
-    fontStyle: 'italic', fontFamily: 'var(--serif)', borderBottom: '1px solid var(--rule-soft)',
-  },
-  viewHint: { fontStyle: 'normal', fontFamily: 'var(--mono)', fontSize: 9.5, color: 'var(--ink-faint)', letterSpacing: '0.04em' },
-  legend: { display: 'flex', gap: 10, fontSize: 10, color: 'var(--ink-soft)', flexWrap: 'wrap', fontFamily: 'var(--mono)' },
-  legendItem: { display: 'inline-flex', alignItems: 'center', gap: 3 },
-  dot: { width: 9, height: 9, borderRadius: '50%', display: 'inline-block' },
-  canvas: { flex: 1, minHeight: 300, background: 'var(--paper)' },
-  loading: {
-    position: 'absolute', top: 80, right: 20, padding: '4px 10px',
-    background: 'var(--paper)', border: '1px solid var(--rule)', borderRadius: 'var(--r-sm)',
-    fontSize: 12, color: 'var(--ink-soft)', fontFamily: 'var(--sans)',
-  },
-  mergeBar: {
-    display: 'flex', alignItems: 'center', gap: 8, padding: '6px 12px',
-    background: 'var(--danger-soft)', borderBottom: '1px solid var(--danger)',
-    fontSize: 12, color: 'var(--danger)', fontFamily: 'var(--sans)',
-  },
-  mergeBtn: { padding: '3px 10px', fontSize: 12, background: 'var(--danger)', color: '#fff', border: 'none', borderRadius: 'var(--r-sm)', cursor: 'pointer' },
-  clearBtn: { padding: '3px 10px', fontSize: 12, background: 'transparent', color: 'var(--danger)', border: '1px solid var(--danger)', borderRadius: 'var(--r-sm)', cursor: 'pointer' },
-  // P6 路线视图 overlay（R9：热色保留，路线语义叠加）
-  routeBar: {
-    display: 'flex', alignItems: 'center', gap: 10, padding: '5px 12px',
-    borderBottom: '1px solid var(--rule-soft)', background: 'var(--paper-soft)',
-    fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--ink-soft)',
-  },
-  routeBarLabel: { color: 'var(--ink)', letterSpacing: '0.04em' },
-  routeSegments: { display: 'inline-flex', gap: 3 },
-  routeSeg: { width: 26, height: 6, borderRadius: 3, display: 'inline-block' },
-  routeFiltered: { color: 'var(--ink-faint)', fontSize: 10 },
-  routeExitBtn: {
-    marginLeft: 'auto', padding: '2px 10px', fontSize: 10.5, cursor: 'pointer',
-    background: 'transparent', color: 'var(--ink-soft)',
-    border: '1px solid var(--rule)', borderRadius: 'var(--r-sm)', fontFamily: 'var(--sans)',
-  },
+    {route && graph.levels && <RouteNote route={route} graph={graph} detail={detail} change={source.changeLevel} />}
+    {full && !route && !!scene.nodes.length && <>
+      {controls}
+      <OverviewNote graph={scene.all} detail={detail} organizer={organizer} retry={source.retry}
+        peerCount={peers.length} openPeers={showEvidence} expanded={panel === 'evidence'} />
+    </>}
+    {!full && !!scene.nodes.length && <>
+      {controls}
+      <GraphNote key={[qaId,selected].join(':')} scene={scene} layer={layer} current={current} detail={detail}
+        drafts={drafts} dismiss={dismiss} mentions={mentions}
+        expanded={panel === 'evidence'} showEvidence={showEvidence}
+        onDraft={() => { if (panel === 'evidence') setPanel(query ? 'search' : '') }}
+        close={close} explore={explore} remaining={remaining.length} openList={() => switchPanel('more')} />
+    </>}
+  </section>
 }

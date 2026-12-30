@@ -106,11 +106,14 @@ export default function TreeView() {
     try {
       const uid = localStorage.getItem('starMindAgent.uid') || 'default'
       const result = await api.uploadMarkdown(uid, file)
-      setActiveSession(result.qa_id)  // 用 L0 qa_id 作 active session
+      if (!result.session_id || !result.qa_id) throw new Error('上传响应缺少会话或材料根节点')
       resetStack()
+      setActiveSession(result.session_id)
       // 建 L0 根层：question=文件名，answer=md 原文（渲染器渲染，含 mermaid/表格）
       setRoot({
         qa_id: result.qa_id,
+        material_id: result.material_id,
+        depth: 0,
         question: result.title,
         answer: result.content,
         status: 'waiting',
@@ -118,7 +121,7 @@ export default function TreeView() {
         layer_summary: '',
         loading: false,
       })
-      // 如果后端已抽取概念，updateLayer 已含；否则本地补抽（省略，L0 显示全文即可）
+      clearInflight() // 已有材料原文，不会再收到流结束通知。
     } catch (err) {
       alert(`导入失败: ${err.message}`)
     } finally {
@@ -399,7 +402,7 @@ function TreeNode({ node, depth, currentPath, onSwitch, onAsk }) {
   const isAsk = layerInfo.kind === 'ask'
   // 该层概念完成度:已理解数 / 总数(无概念则不显示)
   const concepts = node.concepts || []
-  const understoodN = concepts.filter((c) => c.understood || (c.explore_count >= 2)).length
+  const understoodN = concepts.filter((c) => c.understood).length
   const layerPct = concepts.length > 0 ? understoodN / concepts.length : null
   // 学习进度(背景进度条):阅读进度驱动(视觉中心位置+停留时长双信号),
   // 读满自动完成;手动 check 保留作覆盖入口(切层/追问等小层不需要"读满")

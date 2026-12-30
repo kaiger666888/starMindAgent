@@ -6,8 +6,7 @@
 - 节点态：mastered（属 passed 层目标 或 understood==true）/ route_touched（属任一层
   目标）/ untouched（仅 1-hop 上下文）；level_tags = 触达它的层号列表。
 - cross-links 仅 L4：level_index==4 边集含 co_occurrence，其余仅 user_click（R9）。
-- 实现只读复用 concept_service.get_graph（concept 包零编辑）；understood 素材
-  get_graph 不携带，另做一次只读 ConceptNode 批查（零写路径）。
+- 从会话图读取节点，仅补查尚未进入会话图的路线目标。
 """
 from __future__ import annotations
 
@@ -106,20 +105,17 @@ async def get_route_graph(project_id: str, level_index: int | None = None) -> di
             neighbors.add(e["source_id"])
     candidate_ids = seed_ids | neighbors
 
-    # —— 只读批查候选节点富化素材（understood/explore_count，get_graph 不带 understood）——
-    node_info: dict[str, dict] = {}
-    if candidate_ids:
+    # A route can target concepts before the first QA mentions them.
+    node_info = {n["concept_id"]: n for n in g["nodes"] if n["concept_id"] in candidate_ids}
+    missing = candidate_ids.difference(node_info)
+    if missing:
         async with session_scope() as s:
-            rows = (await s.execute(
-                select(ConceptNode).where(ConceptNode.concept_id.in_(candidate_ids))
-            )).scalars().all()
-            for n in rows:
-                node_info[str(n.concept_id)] = {
-                    "concept_id": str(n.concept_id),
-                    "canonical_name": n.canonical_name,
-                    "explore_count": n.explore_count,
-                    "understood": bool(n.understood),
-                }
+            rows = await s.execute(
+                select(ConceptNode.concept_id, ConceptNode.canonical_name,
+                       ConceptNode.explore_count, ConceptNode.understood)
+                .where(ConceptNode.concept_id.in_(missing))
+            )
+            node_info.update((r.concept_id, r._asdict()) for r in rows)
 
     # ≤30 护栏：(explore_count desc, canonical_name) 排序截断（R3）
     total_before_cap = len(candidate_ids)

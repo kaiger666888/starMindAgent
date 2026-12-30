@@ -144,12 +144,22 @@ export function addChildLayer(parentQaId, layer) {
 
 export function setActiveSession(sid) { set({ activeSessionId: sid }) }
 
+// The graph fetched alongside a restored notebook belongs to this particular
+// initial path. Consume it once. Navigating to a different path drops the key.
+const restoredGraphs = new WeakMap()
+export function takeRestoredGraph(sessionId) {
+  const path = state.currentPath
+  const graph = restoredGraphs.get(path)
+  restoredGraphs.delete(path)
+  if (graph?.session_id === sessionId && sessionId === state.activeSessionId) return graph
+}
+
 // 恢复历史会话:用后端 steps(含 parent_qa_id)重建整棵探索树,
 // 概念从 conceptsById 按 extracted_concept_ids 映射补全。
 // currentPath 落到最深的叶子层,让用户从上次探索的最深处继续。
 // 浏览历史重置为根→…→当前层的路径(丢弃旧的浏览历史)。
-export function restoreSession(sessionId, steps, conceptsById) {
-  if (!steps || steps.length === 0) return false
+export function restoreSession(sessionId, steps, conceptsById, graph) {
+  if (!Array.isArray(steps) || steps.length === 0) return false
 
   // 按 parent_qa_id 建索引:parent_qa_id(null 当根) -> [step, ...]
   const byParent = new Map()
@@ -162,9 +172,9 @@ export function restoreSession(sessionId, steps, conceptsById) {
 
   // 把单个 step 转成 store 节点(概念按 id 映射,保留本层标识顺序)
   const toNode = (st) => {
-    const conceptIds = st.extracted_concept_ids || []
+    const conceptIds = Array.isArray(st.extracted_concept_ids) ? st.extracted_concept_ids : []
     const concepts = conceptIds
-      .map((id) => conceptsById[id])
+      .map((id) => typeof id === 'string' && Object.hasOwn(conceptsById,id) && conceptsById[id])
       .filter(Boolean)
     // 去重(后端可能同 id 重复标识)
     const seen = new Set()
@@ -178,7 +188,8 @@ export function restoreSession(sessionId, steps, conceptsById) {
       question: st.question,
       answer: st.answer || '',
       status: st.status || 'waiting',
-      depth: st.depth || 1,
+      depth: st.depth ?? 1,
+      material_id: st.material_id || null,
       concepts: uniq,
       layer_summary: st.layer_summary || '',
       checked: !!st.checked,
@@ -212,6 +223,9 @@ export function restoreSession(sessionId, steps, conceptsById) {
   }
   dfs(rootNode, [rootNode.qa_id])
 
+  if (graph?.session_id === sessionId && Array.isArray(graph?.nodes) && Array.isArray(graph.edges)) {
+    restoredGraphs.set(deepest.path,graph)
+  }
   set({
     sessionId,
     activeSessionId: sessionId,

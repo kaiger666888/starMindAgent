@@ -205,7 +205,9 @@ async def drilldown(qa_id: str, req: DriftDownRequest):
     # 非 UUID 视为无历史新概念，跳过查询）
     question = req.question
     diff_hint = None
-    if _is_uuid(req.concept_id):
+    # The user's confirmed question is already complete. History hints belong
+    # only to automatically expanded concept prompts, never in an authored title.
+    if req.mode != "ask" and _is_uuid(req.concept_id):
         history = await concept_service.get_concept_history(req.concept_id)
     else:
         history = None
@@ -254,7 +256,8 @@ async def drilldown(qa_id: str, req: DriftDownRequest):
     # 就选段提问：暂存选中原文，前端订阅 stream 时注入 prompt（一次性语境）
     try:
         new_pipe = await pipe.drill_down(
-            parent_qa_id=qa_id, concept_id=req.concept_id, question=question
+            parent_qa_id=qa_id, concept_id=req.concept_id, question=question,
+            from_concept_id=req.from_concept_id,
         )
     except DepthLimitReached as e:
         # 膨胀降级：超 6 层 -> 标注已有概念，不新建推理

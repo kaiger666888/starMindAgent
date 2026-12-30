@@ -407,11 +407,12 @@ class QAStepPipeline:
             return None
 
     async def drill_down(self, parent_qa_id: str, concept_id: str,
-                         question: str | None = None) -> "QAStepPipeline":
+                         question: str | None = None, *,
+                         from_concept_id: str | None = None) -> "QAStepPipeline":
         """出口1：点击概念下钻 → fork 新 QAStep，挂 parent_qa_id。"""
         # 新 QAStep depth = parent.depth + 1，触发器 / repository 兜底膨胀上限
         new_qa = await self.repo.fork_child(
-            self.session_id, parent_qa_id, concept_id, question
+            self.session_id, parent_qa_id, concept_id, question, from_concept_id=from_concept_id
         )
         return QAStepPipeline(
             new_qa.qa_id, self.session_id, new_qa.question,

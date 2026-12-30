@@ -5,7 +5,7 @@
   POST /concept/graph         get_graph(session_id, origin_filter)
   POST /concept/explore       increment_explore(concept_id, kind)
   GET  /concept/global        get_global_graph(user_id, origin_filter)  跨session聚合
-  POST /concept/extend        extend_domain_graph(session_id, hops)      状态三动态扩展
+  POST /concept/extend        extend_domain_graph(session_id, hops, seed_id)      状态三动态扩展
   GET  /concept/{id}/history  get_concept_history(concept_id)            差异化引导
   POST /concept/correct       correct_annotation(qa_id, concept_id, action)  手动纠标注
 """
@@ -14,7 +14,8 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from typing import Optional
 
-from app.concept import concept_service
+from app.concept import concept_service, display
+from app.concept.extensions import MissingSeed
 from app.schemas import MergeRequest, UndoMergeRequest, GraphRequest, ExploreRequest
 
 router = APIRouter(prefix="/concept", tags=["concept"])
@@ -34,6 +35,24 @@ async def undo(req: UndoMergeRequest):
         return await concept_service.undo_merge(req.merge_id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+# PUT is deliberately distinct from the old destructive POST. An older
+# server must reject this request rather than silently ignoring session_id.
+@router.put("/merge")
+async def group_for_display(req: MergeRequest, session_id: str):
+    try:
+        return await display.group(session_id, req.id_a, req.id_b)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.put("/undo")
+async def undo_display_group(req: UndoMergeRequest, session_id: str):
+    try:
+        return await display.ungroup(session_id, req.merge_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/graph")
@@ -88,8 +107,11 @@ async def global_graph(user_id: Optional[str] = Query(None)):
 
 
 @router.post("/extend")
-async def extend(session_id: str, hops: int = Query(1, ge=1, le=2)):
-    return await concept_service.extend_domain_graph(session_id, hops=hops)
+async def extend(session_id: str, hops: int = Query(1, ge=1, le=2), seed_id: Optional[str] = None):
+    try:
+        return await concept_service.extend_domain_graph(session_id, hops=hops, seed_id=seed_id)
+    except MissingSeed as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/{concept_id}/history")

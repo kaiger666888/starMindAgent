@@ -61,6 +61,7 @@ class DriftDownRequest(BaseModel):
     question: Optional[str] = None  # 不给则用概念 canonical_name 作为问题
     mode: Optional[str] = None      # "ask" = 用户自由提问，跳过概念包装
     selection: Optional[str] = None  # 就选段提问：选中的原文（推理语境，不落库）
+    from_concept_id: Optional[str] = None  # 图上的已知起点。缺失不代表父层第一个词
 
 
 class RollbackRequest(BaseModel):

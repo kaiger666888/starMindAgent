@@ -17,7 +17,8 @@ from sqlalchemy import select, func, cast, literal
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.db import session_scope
-from app.models.tables import ConceptNode, AuditLog
+from app.models.tables import ConceptNode
+from app.concept.audit import audit_entry
 from app.concept.thresholds import threshold_service, Thresholds
 
 log = logging.getLogger(__name__)
@@ -328,7 +329,7 @@ class ConceptNormalizer:
     async def _audit(self, qa_id, session_id, candidate_name, matched_alias,
                      similarity, action, llm_verdict, *, survivor_id=None, absorbed_name=None):
         async with session_scope() as s:
-            s.add(AuditLog(
+            s.add(audit_entry(
                 qa_id=qa_id, session_id=session_id,
                 candidate_name=candidate_name, matched_alias=matched_alias,
                 similarity_score=similarity, action=action, llm_verdict=llm_verdict,

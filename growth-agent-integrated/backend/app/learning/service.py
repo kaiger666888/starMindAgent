@@ -46,7 +46,7 @@ def _strip_markdown(md: str) -> str:
 async def import_markdown(user_id: str, title: str, content: str) -> dict:
     """导入 md 文件：存材料 + 建 L0 根 QAStep + 抽取概念。
 
-    返回 {material_id, qa_id, title, content_plain}。
+    返回材料、关联会话、L0 问答和抽取概念。
     """
     content_plain = _strip_markdown(content)
     now = datetime.now(timezone.utc)
@@ -90,7 +90,7 @@ async def import_markdown(user_id: str, title: str, content: str) -> dict:
     concepts = await _extract_concepts_from_material(qa_id, material_id, session_id, content)
 
     return {
-        "material_id": material_id, "qa_id": qa_id,
+        "material_id": material_id, "qa_id": qa_id, "session_id": str(session_id),
         "title": title, "content": content, "content_plain": content_plain,
         "concepts": concepts,
     }
