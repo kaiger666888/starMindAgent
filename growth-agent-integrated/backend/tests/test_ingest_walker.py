@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import shutil
 import zipfile
 from pathlib import Path
 
@@ -46,6 +47,24 @@ EXPECTED_ENTRIES = {
     "docs/guide.md",
     "data/notes.txt",
 }
+
+
+@pytest.fixture(name="mini_repo_dir")
+def _walker_repo(mini_repo_dir: Path, tmp_path: Path) -> Path:
+    """为本模块的本地遍历和 conftest 的 ZIP 夹具提供同一棵完整文件树。"""
+    # 两条过滤样本本身会被 Git 忽略，干净检出时不存在。只在临时副本中生成。
+    work = shutil.copytree(
+        mini_repo_dir, tmp_path / "repo",
+        ignore=shutil.ignore_patterns("secret_dir", "node_modules"),
+    )
+    for rel, content in (
+        ("secret_dir/key.py", b"# ignored example\n"),
+        ("node_modules/dep/index.js", b"// excluded dependency\n"),
+    ):
+        path = work / rel
+        path.parent.mkdir(parents=True)
+        path.write_bytes(content)
+    return work
 
 
 def _entries_by_path(entries):
@@ -235,14 +254,9 @@ async def test_base_spec_real_gitignore_semantics():
     assert reasons[".env.local"] == "gitignore"
 
 
-async def test_walk_local_matches_zip(mini_repo_dir, mini_repo_zip_bytes, tmp_path):
+async def test_walk_local_matches_zip(mini_repo_dir, mini_repo_zip_bytes):
     """本地目录遍历与 zip 同一套规则：同一批文件得到同一 entry 集。"""
-    work = tmp_path / "repo"
-    # 复制时保留字节（shutil.copy2 不改内容；GBK/CRLF 文件原样）
-    import shutil
-
-    shutil.copytree(mini_repo_dir, work)
-    entries, skipped = walk_local(str(work))
+    entries, skipped = walk_local(str(mini_repo_dir))
     got = _entries_by_path(entries)
     assert set(got) == EXPECTED_ENTRIES
     skip_map = {s["path"]: s["reason"] for s in skipped}
@@ -250,9 +264,30 @@ async def test_walk_local_matches_zip(mini_repo_dir, mini_repo_zip_bytes, tmp_pa
     assert skip_map[".env"] == "secret_file"
     # 排除目录被剪枝（os.walk 不入栈）：其内部文件不进 entries 也不进 skipped
     assert not any(p.startswith(("node_modules/", "build/")) for p in got)
+    assert not any(p.startswith(("node_modules/", "build/")) for p in skip_map)
     # 与 zip 结果完全同构（sha1 是路径无关的字节哈希 → 一致）
     zentries, _ = walk_zip(mini_repo_zip_bytes)
     assert {e.rel_path: e.sha1 for e in entries} == {e.rel_path: e.sha1 for e in zentries}
+
+
+async def test_nested_gitignore_and_secret_reasons_match(tmp_path):
+    """同名敏感文件在忽略目录内外都不能进入 entries，跳过原因按规则优先级区分。"""
+    members = {
+        "ignored/nested/.env": b"EXAMPLE=ignored\n",
+        "src/.env": b"EXAMPLE=private\n",
+        ".gitignore": b"ignored/\n",
+    }
+    for name, data in members.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    for entries, skipped in (walk_zip(_make_zip(members)), walk_local(str(tmp_path))):
+        assert [e.rel_path for e in entries] == [".gitignore"]
+        assert {s["path"]: s["reason"] for s in skipped} == {
+            "ignored/nested/.env": "gitignore",
+            "src/.env": "secret_file",
+        }
 
 
 async def test_walk_local_missing_dir():

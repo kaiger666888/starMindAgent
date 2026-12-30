@@ -101,7 +101,12 @@ def test_pack_budget_empty():
     assert out == [] and text == ""
 
 
-# —— ⑥ 降级门控矩阵（向量腿不发起，用计数 stub） ——
+# —— ⑥ 降级门控矩阵 ——
+
+class _AvailableGate:
+    """仅供配置检查，实际查询必须使用 retrieval_embedder。"""
+    available = True
+
 
 class _CountingEmbedder:
     available = True
@@ -117,6 +122,8 @@ class _CountingEmbedder:
 @pytest.fixture
 def counting_stub(monkeypatch):
     stub = _CountingEmbedder()
+    # 单独验证 embedder 门控，避免运行环境的 SQLite 提前返回。SQLite 用例显式覆盖。
+    monkeypatch.setattr(rt, "is_sqlite", lambda: False)
     monkeypatch.setattr(rt, "retrieval_embedder", lambda: stub)
     return stub
 
@@ -150,29 +157,14 @@ async def test_gate_sqlite_no_vector_query(monkeypatch, counting_stub):
 
 async def test_gate_open_issues_single_embed(monkeypatch, counting_stub):
     """门开 + embedder 可用：恰好一次 embed 调用（DB 查询用假 session 隔离）。"""
-    from contextlib import asynccontextmanager
     from app.learning import embedder as emb_mod
 
-    class _OK:
-        available = True
-
-    monkeypatch.setattr(emb_mod, "default_embedder", lambda: _OK())
-
-    class _FakeResult:
-        def all(self):
-            return []
-
-    class _FakeSession:
-        async def execute(self, stmt):
-            return _FakeResult()
-
-    @asynccontextmanager
-    async def fake_scope():
-        yield _FakeSession()
-
-    monkeypatch.setattr(rt, "session_scope", fake_scope)
+    monkeypatch.setattr(emb_mod, "default_embedder", _AvailableGate)
+    script = [[]]
+    monkeypatch.setattr(rt, "session_scope", _scoped(script))
     assert await rt._vector_leg("mat-1", "q", "bge-m3") == {}
     assert counting_stub.embed_calls == 1
+    assert not script  # 确实执行了向量查询，不能因异常降级返回空结果而误过
 
 
 # —— ⑦ 词法腿打分口径（假 session 隔离） ——
@@ -243,6 +235,21 @@ async def test_context_from_chunks_shape_and_prefix(monkeypatch):
     assert result["matched_chunks"] == 2
     assert result["preparation"] == round(2 / 6, 3)
     assert result["snippets"][1] == "docs/raft.md — Raft 用随机超时选主"
+
+
+async def test_vector_only_hit_when_lexical_leg_misses(monkeypatch, counting_stub):
+    """词法零命中不关闭向量腿，向量独有的命中也应参与组装。"""
+    from app.learning import embedder as emb_mod
+
+    monkeypatch.setattr(emb_mod, "default_embedder", _AvailableGate)
+    # COUNT → 词法无结果 → 向量召回 → 按 ID 取回正文
+    script = [[(3,)], [], [(7,)], [(7, "语义匹配", None, None, None)]]
+    monkeypatch.setattr(rt, "session_scope", _scoped(script))
+    result = await rt.context_from_chunks("mat-1", "similarity")
+    assert counting_stub.embed_calls == 1
+    assert result["matched_chunks"] == 1
+    assert result["snippets"] == ["语义匹配"]
+    assert not script
 
 
 async def test_context_from_chunks_zero_hit_empty_return(monkeypatch):
